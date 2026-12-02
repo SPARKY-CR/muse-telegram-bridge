@@ -31,7 +31,7 @@ Set up the Muse–Telegram bridge from this repo (https://github.com/<owner>/mus
 1. Walk me through creating a Telegram bot with @BotFather (/newbot). Then give me the secure link to enter the bot token — register it as the `custom.telegram` connection (host api.telegram.org, placement `url_path_segment:/bot{}`). Never ask me to paste the token in chat, and never print or log it.
 2. Ask me to message the bot and press Start, then read my numeric chat id from the bot's updates.
 3. Set up the bridge: copy the files into place, write state.json with my chat id, and start the poller in the background.
-4. Create a Muse hook from poller/hook-script.sh (poll every 30 seconds) using the worker instruction in docs/worker-prompt.md.
+4. Create a Muse hook from poller/hook-script.sh (poll every 5 seconds) using the worker instruction in docs/worker-prompt.md.
 5. Send me a test message on Telegram with the main menu keyboard and confirm the bridge is live.
 6. If I want voice messages, install the local Whisper model as described in the README.
 
@@ -43,14 +43,14 @@ Rules: only my chat id may be answered (ignore strangers); keep the typing keepe
 ```
 Telegram ──getUpdates──► poller.py ──append──► inbox.jsonl
                                                    │
-                                          hook (every 30s)
+                                          hook (every 5s)
                                                    │ new message from you
                                                    ▼
                                         Muse worker agent ──telegram.py──► Telegram reply
 ```
 
 - **poller.py** long-polls Telegram forever (no agent turns, no tokens). It claims each update, writes it to the inbox, and starts a typing keeper + stuck watchdog for your messages.
-- **hook-script.sh** runs every 30 seconds, wakes a Muse agent only when a new message from you exists, and restarts the poller if it died or hung.
+- **hook-script.sh** runs every 5 seconds, wakes a Muse agent only when a new message from you exists, and restarts the poller if it died or hung.
 - **telegram.py** is the Bot API helper (send, send_photo, download, edit, react, inline keyboards, callbacks).
 - The **worker agent** (prompt in `docs/worker-prompt.md`) reads the message, does the work, and replies on Telegram.
 
@@ -106,7 +106,7 @@ cat runtime/poller-state.json
 
 ### 6. Install the hook (Muse)
 
-Create a Muse hook from `poller/hook-script.sh` (poll every 30 s) with the worker instruction in `docs/worker-prompt.md`. The hook wakes Muse only when you message the bot.
+Create a Muse hook from `poller/hook-script.sh` (poll every 5 s) with the worker instruction in `docs/worker-prompt.md`. The hook wakes Muse only when you message the bot.
 
 If Muse stores the hook body somewhere other than the repo (the usual case), set `BRIDGE_ROOT` to the repository root in the hook's environment, so the hook can find `poller.py` and `scan_inbox.py`. Without it, the hook fails loudly instead of silently never waking. The hook's working directory defaults to `$BRIDGE_ROOT/runtime`; set `BRIDGE_DIR` explicitly when the runtime lives elsewhere — every path the hook, the poller, and the agent use (inbox, seen/pending markers, handled.txt, downloads, outbox) derives from it, so a custom location can never strand a file in the wrong directory. The seen/pending markers live in the working directory next to the inbox by default; `BRIDGE_SEEN_DIR` overrides that. `BRIDGE_CONFIG` and `BRIDGE_CHAT_ID` override the owner config file and chat id. Upgrading from a pre-v3 install: if the new marker location is empty, the hook copies the old markers from `$HOME/hooks/state/telegram-webhook` once (`BRIDGE_LEGACY_SEEN_DIR` overrides that path), so the upgrade does not re-wake the last day of messages; messages already handled are skipped anyway.
 

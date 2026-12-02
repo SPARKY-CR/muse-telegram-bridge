@@ -81,7 +81,16 @@ Usage:
 
 Prints one JSON object to stdout:
   {"new_messages": [...], "max_update_id": N, "seen": S,
-   "pending": P, "dropped": [...], "warnings": [...]}
+   "pending": P, "dropped": [...], "warnings": [...],
+   "locked": bool, "mode": str}
+Every delivered entry also carries "locked"/"mode" (the
+effective settings, so the worker needs no settings_get), a
+typed private entry always carries "thinking_draft_id" (equal
+to its message_id by construction), and a lone plain typed
+private message whose draft is streaming (no fallback
+placeholder) carries "fast_lane": true. The stamp is a
+per-wake decision stamped on a copy: it is never written
+into pending.json and never survives into a redelivery.
 Exits 0 on success, 1 on a fatal error (the hook then stays silent).
 A second scan running at the same time exits 0 with an empty
 payload (the hook serializes scans, but defense in depth).
@@ -420,10 +429,14 @@ def _dropped_notice_due(entry, now, retry_after):
     return now - notified >= interval, interval
 
 
-def _settings_locked(pending_path, settings_path=None):
-    """Locked flag from settings.json (write-pause). Missing or
-    malformed settings fail open to unlocked, matching the
-    helper's settings_get defaults."""
+SETTINGS_MODES = ("short", "deep", "study", "code")
+
+
+def _settings(pending_path, settings_path=None):
+    """(locked, mode) from settings.json, with the helper's
+    settings_get defaults (unlocked, "short") for missing or
+    malformed values. The scan stamps both onto every wake
+    entry, so the worker needs no settings_get round trip."""
     path = settings_path or os.environ.get("TELEGRAM_SETTINGS_FILE")
     if not path:
         path = os.path.join(
@@ -431,7 +444,17 @@ def _settings_locked(pending_path, settings_path=None):
             "settings.json")
     data = bridge_common.load_json_file(path) or {}
     locked = data.get("locked")
-    return locked if isinstance(locked, bool) else False
+    locked = locked if isinstance(locked, bool) else False
+    mode = data.get("mode")
+    mode = mode if mode in SETTINGS_MODES else "short"
+    return locked, mode
+
+
+def _settings_locked(pending_path, settings_path=None):
+    """Locked flag from settings.json (write-pause). Missing or
+    malformed settings fail open to unlocked, matching the
+    helper's settings_get defaults."""
+    return _settings(pending_path, settings_path)[0]
 
 
 def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
@@ -484,7 +507,7 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         epoch_boundary_at = now
     pending = _sanitize_pending(
         load_pending(pending_path), warnings, retry_after)
-    locked = _settings_locked(pending_path, settings_path)
+    locked, mode = _settings(pending_path, settings_path)
 
     # Confirm pending messages the agent has handled since the
     # last scan; drop them so they are never re-woken. A dropped
@@ -556,11 +579,33 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
                     ph["placeholder_message_id"]
         elif ph:
             payload["placeholder_message_id"] = ph
+        # Finding 4: for typed private turns the thinking draft
+        # id IS the message id by construction (the poller opens
+        # the draft with draft_id == message_id, and a draft
+        # write is create-or-update), so hand it to the worker
+        # unconditionally instead of depending on
+        # placeholders.json having been written before this scan
+        # ran — a hook tick inside that window used to leave the
+        # worker with no id at all, and it sent a second
+        # thinking bubble. When the poller recorded a fallback
+        # placeholder instead (its draft call failed), the
+        # placeholder path wins and no draft id is stamped.
+        if payload.get("turn_class") == "typed" \
+                and payload.get("chat_type") == "private" \
+                and "placeholder_message_id" not in payload \
+                and isinstance(payload.get("message_id"), int) \
+                and not isinstance(payload.get("message_id"), bool) \
+                and payload.get("message_id"):
+            payload["thinking_draft_id"] = payload["message_id"]
         # Deterministic pre-router: typed slash commands are
         # parsed against the gate table and live settings, so
         # unknown/locked-blocked commands carry a fixed-reply
         # class and never reach tool use.
         bridge_common.apply_command_gate(payload, locked=locked)
+        # The effective settings ride on every entry, so the
+        # worker needs no settings_get round trip.
+        payload["locked"] = locked
+        payload["mode"] = mode
         if seen_missing and uid <= seen:
             # Recovering from a lost marker: deliver only fresh
             # updates, but still advance past the old ones. The
@@ -691,7 +736,18 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         if len(new_messages) >= bridge_common.MAX_MESSAGES_PER_WAKE:
             continue
         redelivered = dict(payload)
+        # B2, layer (b): a redelivery NEVER carries the
+        # fast-lane stamp. Payloads persisted by older code may
+        # still hold one, so strip it at creation, not only in
+        # the single-entry cleanup below (which a multi-entry
+        # wake never reaches).
+        redelivered.pop("fast_lane", None)
         bridge_common.apply_command_gate(redelivered, locked=locked)
+        redelivered["locked"] = locked
+        redelivered["mode"] = mode
+        # A redelivery is never a fast-lane turn: the fast-lane
+        # decision below clears any stale stamp the stored
+        # payload carried from its first wake.
         redelivered["redelivery"] = True
         redelivered["attempt"] = attempts + 1
         new_messages.append(redelivered)
@@ -699,6 +755,41 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         pending[uid]["attempts"] = attempts + 1
         warnings.append(f"re-waking unhandled update {uid} "
                         f"(attempt {attempts + 1})")
+
+    # Fast lane (stage 2): decided HERE by the scan, never by
+    # the worker's reading of the text. Only a lone plain typed
+    # message qualifies: no command, no redelivery, and no
+    # dropped notices riding along in the same wake. It must
+    # also be a private turn whose thinking draft is actually
+    # streaming (B1): the fast-lane reply sends a NEW message
+    # and finalizes the draft, so an entry carrying a fallback
+    # placeholder_message_id (the poller had to send a real
+    # placeholder — a draft failure, or a group chat, where
+    # drafts do not exist) would leave that placeholder orphaned
+    # next to the reply. Anything else takes the full path.
+    if len(new_messages) == 1 and not dropped:
+        entry = new_messages[0]
+        if entry.get("kind") == "message" \
+                and entry.get("origin") == "typed_text" \
+                and entry.get("command_class") == "message" \
+                and entry.get("chat_type") == "private" \
+                and entry.get("thinking_draft_id") \
+                and "placeholder_message_id" not in entry \
+                and not entry.get("parsed_command") \
+                and not entry.get("redelivery"):
+            # B2, layer (a): stamp a COPY for the wake payload.
+            # The entry object is the very dict stored in
+            # pending, so stamping it in place would persist
+            # fast_lane into pending.json, where it would
+            # survive into a later redelivery and skip the
+            # redelivery checks. fast_lane is a per-wake
+            # decision; it is never persisted.
+            stamped = dict(entry)
+            stamped.pop("fast_lane", None)
+            stamped["fast_lane"] = True
+            new_messages[0] = stamped
+        else:
+            entry.pop("fast_lane", None)
 
     new_seen = max_seen
     if not dry_run:
@@ -723,7 +814,9 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
                "seen": new_seen,
                "pending": len(pending),
                "dropped": dropped,
-               "warnings": warnings}
+               "warnings": warnings,
+               "locked": locked,
+               "mode": mode}
     return payload, warnings
 
 

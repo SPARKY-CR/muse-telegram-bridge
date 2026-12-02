@@ -53,7 +53,10 @@ Usage:
                                       [--menu NAME] [--parse-mode HTML]
   telegram.py send_rich <chat_id> <html|-> [--reply-to ID] [--rtl]
                                       [--protect-content] [--strip-urls]
-                                      [--markdown]
+                                      [--markdown] [--draft-id ID]
+  telegram.py turn_begin <chat_id:message_id>
+  telegram.py reply <chat_id:message_id> <html|-> [--rtl] [--markdown]
+                                      [--protect-content] [--strip-urls]
   telegram.py send_rich_draft <chat_id> <draft_id> <html|->
                                       [--rtl] [--markdown]
   telegram.py edit_rich <chat_id> <message_id> <html|->
@@ -83,6 +86,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import html
@@ -96,6 +100,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -257,8 +262,87 @@ def _redacted_error(exc, token):
     raise RuntimeError(bridge_common.redact(str(exc), [token])) from None
 
 
-def call(method, params=None, timeout=30):
-    """Call a Telegram Bot API method (POST JSON when params are given)."""
+# Methods whose sends race with the poller's thinking-draft
+# animator: a rich send/draft and an animator keepalive frame for
+# the same draft must never be in flight at the same time, or the
+# frame can land on top of the worker's text (review finding 2).
+_DRAFT_LOCK_METHODS = frozenset({"sendRichMessage", "sendRichMessageDraft"})
+_draft_lock_local = threading.local()
+
+
+@contextlib.contextmanager
+def draft_coordination_lock(runtime_dir=None):
+    """Hold the shared draft flock (runtime/draft.lock).
+
+    The transport layer takes it around the HTTP call (and its
+    activity-log write) for rich sends/drafts; the poller's
+    animator takes it across re-read-log -> decide -> send, so a
+    keepalive frame can never be decided on a stale log while a
+    worker send is in flight. Re-entrant within one thread (the
+    animator's locked send goes through call(), which locks
+    again); one process serves exactly one bridge runtime, so a
+    nested call always wants the same lock. Best-effort: when
+    the lock file cannot be opened, the caller proceeds
+    unlocked rather than failing the send."""
+    depth = getattr(_draft_lock_local, "depth", 0)
+    if depth > 0:
+        _draft_lock_local.depth = depth + 1
+        try:
+            yield
+        finally:
+            _draft_lock_local.depth = depth
+        return
+    fd = None
+    try:
+        runtime = runtime_dir or _bridge_runtime_dir()
+        os.makedirs(runtime, exist_ok=True)
+        fd = os.open(os.path.join(runtime, "draft.lock"),
+                     os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+            fd = None
+    _draft_lock_local.depth = 1
+    try:
+        yield
+    finally:
+        _draft_lock_local.depth = 0
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+
+_log_own_local = threading.local()
+
+
+@contextlib.contextmanager
+def log_own_frames():
+    """Tag API calls made inside this block as the caller's own
+    coordination frames ("own": true in the activity log). The
+    poller's animator wraps its status/keepalive sends in this,
+    so the log state machine can tell animator frames from
+    worker content by an explicit flag instead of matching
+    message text (review finding 5). Thread-local: the tag
+    applies to calls made on the same thread, which is exactly
+    the thread that entered the block."""
+    previous = getattr(_log_own_local, "own", False)
+    _log_own_local.own = True
+    try:
+        yield
+    finally:
+        _log_own_local.own = previous
+
+
+def call(method, params=None, timeout=30, finalizes=None):
+    """Call a Telegram Bot API method (POST JSON when params are given).
+
+    `finalizes` (a draft id) is recorded in the activity log for
+    a sendRichMessage that completes a thinking draft, so the
+    poller's animator stops for THAT draft only (finding 1)."""
     token = get_token()
     # Raw token/surrogate, unencoded: Sentinel only replaces the literal
     # hsurr: form in the path. (See module docstring for why the
@@ -274,13 +358,20 @@ def call(method, params=None, timeout=30):
     request = urllib.request.Request(
         url, data=data, headers=headers, method="POST" if data else "GET"
     )
+    # The lock wraps the HTTP call AND the activity-log write:
+    # the animator must never observe "request done but log
+    # entry not yet written" (finding 2).
+    lock = draft_coordination_lock() \
+        if method in _DRAFT_LOCK_METHODS else contextlib.nullcontext()
     try:
-        with urllib.request.build_opener(NoRedirect()).open(
-            request, timeout=timeout
-        ) as response:
-            result = read_json_response(response)
-            _log_api_call(method, params, result)
-            return result
+        with lock:
+            with urllib.request.build_opener(NoRedirect()).open(
+                request, timeout=timeout
+            ) as response:
+                result = read_json_response(response)
+                _log_api_call(method, params, result,
+                              finalizes=finalizes)
+                return result
     except Exception as exc:  # noqa: BLE001 - redacted re-raise
         _redacted_error(exc, token)
 
@@ -296,12 +387,18 @@ _LOG_METHODS = frozenset({
 })
 
 
-def _log_api_call(method, params, result):
+def _log_api_call(method, params, result, finalizes=None):
     """Transport-level activity-log entry: EVERY call to a
     message-affecting method through this module is recorded,
     whoever the caller is (poller, helper CLI, worker, any
     bridge script), so no send can bypass the log by skipping
-    the CLI layer. Best-effort via _log_draft_update."""
+    the CLI layer. Best-effort via _log_draft_update.
+
+    Privacy (finding 5): the entry NEVER carries message text —
+    only its length. Animator frames are recognised by the
+    explicit "own" flag (see log_own_frames), never by matching
+    text, and a final send carries "finalizes": <draft_id> so
+    the animator stops for that draft only (finding 1)."""
     if method not in _LOG_METHODS or not isinstance(params, dict):
         return
     fields = {"method": method, "chat_id": params.get("chat_id")}
@@ -318,7 +415,11 @@ def _log_api_call(method, params, result):
     if text is None and isinstance(rich, dict):
         text = rich.get("html") or rich.get("markdown")
     if text:
-        fields["text"] = _plain_preview(str(text))
+        fields["text_len"] = len(str(text))
+    if getattr(_log_own_local, "own", False):
+        fields["own"] = True
+    if finalizes is not None:
+        fields["finalizes"] = finalizes
     _log_draft_update("api", **fields)
 
 
@@ -885,34 +986,38 @@ def _rich_message(text, rtl=False, markdown=False):
     return rich
 
 
+DRAFT_LOG_MAX_BYTES = 1024 * 1024  # rotate the activity log past 1 MB
+
+
 def _log_draft_update(source, **fields):
     """Append one JSON line to runtime/draft-updates.jsonl.
 
     The thinking draft has two writers (the poller's animator
-    and the worker through this helper); this log is how an
-    overwrite fight between them gets diagnosed. Best-effort:
-    logging must never break a send."""
+    and the worker through this helper); this log is how they
+    coordinate (and how an overwrite fight between them gets
+    diagnosed). Timestamps are epoch floats. The file rotates
+    once past DRAFT_LOG_MAX_BYTES, keeping one .1 rollover
+    (finding 5). Best-effort: logging must never break a send."""
     try:
         runtime = _bridge_runtime_dir()
         os.makedirs(runtime, exist_ok=True)
-        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                 "src": source}
+        path = os.path.join(runtime, "draft-updates.jsonl")
+        entry = {"ts": time.time(), "src": source}
         entry.update(fields)
-        with open(os.path.join(runtime, "draft-updates.jsonl"),
-                  "a", encoding="utf-8") as fh:
+        try:
+            if os.path.getsize(path) > DRAFT_LOG_MAX_BYTES:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
 
-def _plain_preview(text, limit=80):
-    plain = re.sub(r"<[^>]+>", " ", text or "")
-    return " ".join(plain.split())[:limit]
-
-
 def send_rich(chat_id, html_text, reply_to=None, rtl=False,
               protect_content=False, strip_urls_flag=False,
-              markdown=False):
+              markdown=False, draft_id=None):
     """Send a Telegram Rich Message (Bot API 10.1 sendRichMessage).
 
     Rich HTML goes beyond the sendMessage allow-list: headings,
@@ -922,7 +1027,10 @@ def send_rich(chat_id, html_text, reply_to=None, rtl=False,
     strip_urls_flag, bare URLs are removed first, matching the
     data/media-turn rule. rtl sets InputRichMessage.is_rtl so
     Persian renders right-to-left. Raises on API error so the
-    caller can fall back to send_text."""
+    caller can fall back to send_text. When this send completes
+    a thinking draft, pass draft_id: the activity log records it
+    as finalizing THAT draft, so the poller's animator stops for
+    it and not for unrelated sends (finding 1)."""
     if strip_urls_flag:
         html_text = strip_urls(html_text)
     params = {"chat_id": chat_id,
@@ -932,7 +1040,31 @@ def send_rich(chat_id, html_text, reply_to=None, rtl=False,
         params["allow_sending_without_reply"] = True
     if protect_content:
         params["protect_content"] = True
-    return call("sendRichMessage", params, timeout=60)
+    return call("sendRichMessage", params, timeout=60,
+                finalizes=draft_id)
+
+
+def _write_draft_sidecar(draft_id, text, rtl, markdown):
+    """Mirror a sent draft's full text to
+    runtime/draft-last-<draft_id>.html (+ a .json meta sibling),
+    so the poller's animator can keep guarding the draft after
+    the worker's first write by re-sending this exact content
+    when the preview would otherwise expire (finding 3).
+    Best-effort: a lost mirror only means the guard falls back
+    to status frames."""
+    try:
+        runtime = _bridge_runtime_dir()
+        os.makedirs(runtime, exist_ok=True)
+        base = os.path.join(runtime, "draft-last-%d" % int(draft_id))
+        tmp = base + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, base + ".html")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"rtl": bool(rtl), "markdown": bool(markdown)}, fh)
+        os.replace(tmp, base + ".json")
+    except Exception:  # noqa: BLE001 - mirror is best-effort
+        pass
 
 
 def send_rich_draft(chat_id, draft_id, text, rtl=False,
@@ -942,10 +1074,14 @@ def send_rich_draft(chat_id, draft_id, text, rtl=False,
     Private chats only. The draft is an ephemeral 30-second
     preview; updates with the same non-zero draft_id animate.
     The caller MUST finalize with send_rich, or the draft simply
-    disappears. Drafts may use the draft-only <tg-thinking> block."""
+    disappears. Drafts may use the draft-only <tg-thinking> block.
+    Every successful write is mirrored to a sidecar file so the
+    poller's animator can guard the draft (finding 3)."""
     params = {"chat_id": int(chat_id), "draft_id": int(draft_id),
               "rich_message": _rich_message(text, rtl, markdown)}
-    return call("sendRichMessageDraft", params, timeout=30)
+    result = call("sendRichMessageDraft", params, timeout=30)
+    _write_draft_sidecar(draft_id, text, rtl, markdown)
+    return result
 
 
 def edit_rich(chat_id, message_id, text, rtl=False, markdown=False):
@@ -2073,6 +2209,77 @@ def poller_running(lock_path=None):
     return False
 
 
+def _parse_turn_key(key):
+    """Split a handled key into (chat_id, message_id). Keys are
+    'chat_id:message_id' for messages and 'chat_id:cb:<id>' for
+    callbacks (message_id None there). A malformed chat part is
+    a ValueError; a non-numeric message part yields None."""
+    chat, _, rest = str(key).partition(":")
+    try:
+        chat_id = int(chat)
+    except ValueError:
+        raise ValueError(f"bad turn key: {key!r}") from None
+    message_id = None
+    if rest and not rest.startswith("cb:"):
+        try:
+            message_id = int(rest)
+        except ValueError:
+            message_id = None
+    return chat_id, message_id
+
+
+def turn_begin(key):
+    """One-call turn start (fast lane): ack the key AND return
+    the effective settings in one helper call, so a simple turn
+    needs no separate ack + settings_get round trips. Returns
+    {"key", "acked", "settings": {"mode", "locked"}}."""
+    mark_ack(key)
+    return {"key": key, "acked": True, "settings": settings_get()}
+
+
+def reply(key, text, rtl=False, markdown=False, protect_content=False,
+          strip_urls_flag=False):
+    """One-call turn end (fast lane): send the final rich answer
+    for the key's chat and mark the key handled EVEN IF the send
+    fails — on failure, one short plain-text fallback send is
+    tried first, and the key is marked handled either way, so a
+    failed final can never strand the turn into a redelivery
+    loop or leave the owner with silence. The outcome is
+    honest, though: when neither send delivered, the CLI
+    reports ok:false and exits non-zero (the key is still
+    marked handled — that part is spec). The rich send
+    finalizes the key's thinking draft (draft_id == message_id
+    by construction) and threads to the source message. Returns
+    a dict describing exactly what happened."""
+    chat_id, message_id = _parse_turn_key(key)
+    outcome = {"key": key, "sent": False, "fallback": False,
+               "handled": False, "error": None}
+    try:
+        send_rich(chat_id, text, reply_to=message_id, rtl=rtl,
+                  protect_content=protect_content,
+                  strip_urls_flag=strip_urls_flag,
+                  markdown=markdown, draft_id=message_id)
+        outcome["sent"] = True
+    except Exception as exc:  # noqa: BLE001 - reported, then fallback
+        outcome["error"] = str(exc)
+        try:
+            plain = strip_html_tags(text).strip()
+            if len(plain) > 1000:
+                # Mark the cut: a silently truncated fallback
+                # reads as a complete (if odd) answer.
+                plain = plain[:1000] + "(…)"
+            send_text(chat_id, plain or "(empty reply)",
+                      reply_to=message_id)
+            outcome["fallback"] = True
+        except Exception as exc2:  # noqa: BLE001 - still mark handled
+            outcome["error"] = f"{exc}; fallback failed: {exc2}"
+    # mark_handled returns False when the key was already there;
+    # either way the key is in handled.txt once this returns.
+    mark_handled(key)
+    outcome["handled"] = True
+    return outcome
+
+
 def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Telegram Bot API helper")
@@ -2120,6 +2327,10 @@ def main(argv=None):
                         help="Remove bare URLs from the html")
     p_rich.add_argument("--markdown", action="store_true",
                         help="Content is rich markdown, not rich HTML")
+    p_rich.add_argument("--draft-id", type=int, default=None,
+                        help="Thinking draft id this send finalizes "
+                             "(recorded in the activity log so the "
+                             "poller animator stops for this draft)")
 
     p_richdraft = sub.add_parser(
         "send_rich_draft",
@@ -2243,6 +2454,29 @@ def main(argv=None):
     p_ack.add_argument("key", help="Handled key, e.g. 123:456")
     p_ack.add_argument("--ack-file", default=None,
                        help="ack file path (default: handled.txt.ack)")
+
+    p_turn = sub.add_parser(
+        "turn_begin",
+        help="Fast lane turn start: ack a key and print the "
+             "effective settings as JSON, in one call")
+    p_turn.add_argument("key", help="Handled key, e.g. 123:456")
+
+    p_reply = sub.add_parser(
+        "reply",
+        help="Fast lane turn end: send the final rich answer for "
+             "a key and mark it handled even if the send fails "
+             "(one short plain fallback send is tried first; "
+             "exits non-zero when nothing was delivered)")
+    p_reply.add_argument("key", help="Handled key, e.g. 123:456")
+    p_reply.add_argument("text", help="Rich HTML, or - to read stdin")
+    p_reply.add_argument("--rtl", action="store_true",
+                         help="Set is_rtl (use for Persian/Arabic)")
+    p_reply.add_argument("--markdown", action="store_true",
+                         help="Content is rich markdown, not rich HTML")
+    p_reply.add_argument("--protect-content", action="store_true",
+                         help="Prevent forwarding/saving the message")
+    p_reply.add_argument("--strip-urls", action="store_true",
+                         help="Remove bare URLs from the html")
 
     sub.add_parser("set_commands",
                    help="Register the bot command menu")
@@ -2393,7 +2627,8 @@ def main(argv=None):
                                reply_to=args.reply_to, rtl=args.rtl,
                                protect_content=args.protect_content,
                                strip_urls_flag=args.strip_urls,
-                               markdown=args.markdown)
+                               markdown=args.markdown,
+                               draft_id=args.draft_id)
         elif args.command == "send_rich_draft":
             require_allowed_chat(args.chat_id, "send_rich_draft")
             text = args.text
@@ -2472,6 +2707,25 @@ def main(argv=None):
             mark_ack(args.key, ack_path=args.ack_file)
             result = {"ok": True, "result": {"key": args.key,
                                              "acked": True}}
+        elif args.command == "turn_begin":
+            result = {"ok": True, "result": turn_begin(args.key)}
+        elif args.command == "reply":
+            chat_id, _mid = _parse_turn_key(args.key)
+            require_allowed_chat(chat_id, "reply")
+            text = args.text
+            if text == "-":
+                text = sys.stdin.read()
+            outcome = reply(
+                args.key, text, rtl=args.rtl, markdown=args.markdown,
+                protect_content=args.protect_content,
+                strip_urls_flag=args.strip_urls)
+            # Honest result: ok only when something was actually
+            # delivered (rich send or plain fallback). When both
+            # failed the key is still marked handled (see reply),
+            # but the CLI must not claim success.
+            result = {"ok": bool(outcome.get("sent")
+                                 or outcome.get("fallback")),
+                      "result": outcome}
         elif args.command == "set_commands":
             result = set_commands()
         elif args.command == "bridge_status":

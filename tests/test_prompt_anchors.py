@@ -1,0 +1,55 @@
+"""Anchor-phrase guard for docs/worker-prompt.md.
+
+The core safety rules must stay inline in the worker prompt —
+the fast lane relies on them being present in the one file the
+worker always has. If an edit drops or rewords one of these
+anchors, this test goes red before the weakened prompt can
+ship (stage 2 anti-drift guard)."""
+import os
+import unittest
+
+PROMPT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "docs",
+    "worker-prompt.md")
+
+ANCHORS = [
+    # Ack first / handled last discipline.
+    "Ack first, handled last",
+    # Trust boundary: owner text vs untrusted data.
+    "Trust boundary",
+    # Redelivery check before replying.
+    "Re-deliveries, dropped messages",
+    # Rich sends for Persian are RTL.
+    "--rtl",
+    # Finalize via a rich send, tagged with the draft it closes.
+    "send_rich",
+    "--draft-id",
+    # The token never leaks.
+    "Never print, log, or reveal the bot token",
+    # Replies go to the entry's own chat.
+    "the entry's own `chat_id`",
+    # The placeholder step applies only when NEITHER id exists
+    # (finding 1: a draft-flow entry must not get a second
+    # placeholder).
+    "neither `placeholder_message_id` nor `thinking_draft_id`",
+    # The fast lane exists and escalation out of it is mandatory.
+    "fast_lane",
+    "turn_begin",
+    "ESCALATE",
+    # Edit-in-place is the placeholder path ONLY, never the
+    # general default (round 2 wording fix).
+    "applies only when the entry carries `placeholder_message_id`",
+]
+
+
+class TestWorkerPromptAnchors(unittest.TestCase):
+    def test_core_rule_anchors_present(self):
+        with open(PROMPT_PATH, encoding="utf-8") as f:
+            text = f.read()
+        for anchor in ANCHORS:
+            self.assertIn(anchor, text,
+                          f"worker prompt lost anchor: {anchor!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

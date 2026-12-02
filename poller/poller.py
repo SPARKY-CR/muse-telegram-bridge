@@ -159,7 +159,7 @@ def write_heartbeat(state_file, info):
 def _set_progress_deadline(info, seconds):
     """The main loop promises progress within `seconds`: the
     heartbeat thread only refreshes beat_at until then. A bounded
-    wait (a 50 s long poll, a 429 backoff) sets a deadline past
+    wait (a 10 s long poll, a 429 backoff) sets a deadline past
     its end, so a healthy poller keeps beating; a main loop stuck
     past its deadline stops beating and goes stale, so the hook
     can kill and restart it instead of trusting a live-looking
@@ -308,6 +308,7 @@ def run_maintenance(inbox_path, seen_path, handled_path, runtime_dir,
                   recent_ids=recent_ids,
                   epoch_boundary_at=epoch_boundary_at)
     prune_handled(handled_path, log_path)
+    _prune_draft_sidecars(runtime_dir)
     bridge_common.cleanup_stale_locks(
         os.path.join(runtime_dir, "locks"))
 
@@ -534,49 +535,233 @@ def _handled_only(runtime_dir, key):
     return False
 
 
-def _draft_log_state(runtime_dir, chat_id, draft_id, started):
-    """Read the activity log (runtime/draft-updates.jsonl) and
-    report this draft's coordination state:
-      ("foreign", ts)   — the worker wrote its own content into
-                          the draft; it owns the draft now.
-      ("finalized", ts) — a sendRichMessage landed in this chat
-                          after the animator started: the turn's
-                          answer is out.
-      ("own", ts)       — only animator status frames so far;
-                          ts is the newest write to the draft.
-      ("none", None)    — no entries yet.
-    """
+def _entry_ts(entry):
+    """An activity-log entry's timestamp as an epoch float.
+    New entries carry epoch floats; legacy entries carry
+    "%Y-%m-%dT%H:%M:%S%z" strings. Anything else is None."""
+    ts = entry.get("ts")
+    if isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    if isinstance(ts, str):
+        try:
+            return datetime.datetime.strptime(
+                ts, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _read_draft_log_entries(runtime_dir, tail_bytes=128 * 1024):
+    """Read the tail of the activity log
+    (runtime/draft-updates.jsonl) as a list of dicts. Only the
+    tail is read (seek from the end), never the whole file.
+    Bytes-level and fully tolerant (finding 6): invalid UTF-8
+    is replaced per line, malformed JSON is skipped, and
+    non-dict JSON values are dropped — a bad line can never
+    crash the animator."""
     path = os.path.join(runtime_dir, "draft-updates.jsonl")
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.readlines()[-300:]
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > tail_bytes:
+                f.seek(size - tail_bytes)
+                f.readline()  # drop the partial first line
+            raw = f.read()
     except OSError:
-        return ("none", None)
-    own_ts = None
-    for line in lines:
+        return []
+    entries = []
+    for line in raw.split(b"\n"):
+        line = line.strip()
+        if not line:
+            continue
         try:
-            entry = json.loads(line)
+            entry = json.loads(line.decode("utf-8", errors="replace"))
         except ValueError:
             continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _draft_log_state(runtime_dir, chat_id, draft_id, started):
+    """Read the activity log and report this draft's
+    coordination state:
+      ("finalized", ts) — a sendRichMessage whose log entry
+                          carries finalizes == this draft_id
+                          landed: THIS turn's answer is out.
+                          An unrelated send in the same chat no
+                          longer counts (finding 1).
+      ("foreign", ts)   — the worker wrote its own content into
+                          the draft (a draft entry without the
+                          animator's "own" flag — text is never
+                          matched, finding 5); it owns the draft
+                          now. ts is the newest write.
+      ("own", ts)       — only animator status frames so far;
+                          ts is the newest write to the draft.
+      ("none", None)    — no entries for this draft yet.
+
+    Scoping is by draft id / finalizes tag, not by timestamp:
+    draft ids are message ids (unique per turn), and the
+    poller's initial draft frame is written a few milliseconds
+    BEFORE this animator's `started`, so a ts >= started filter
+    would blind the state machine to its own first frame. The
+    `started` argument is kept for signature compatibility.
+    """
+    finalized_ts = None
+    last_ts = None
+    saw_foreign = False
+    saw_own = False
+    for entry in _read_draft_log_entries(runtime_dir):
         if str(entry.get("chat_id")) != str(chat_id):
             continue
-        try:
-            ts = datetime.datetime.strptime(
-                entry.get("ts", ""),
-                "%Y-%m-%dT%H:%M:%S%z").timestamp()
-        except ValueError:
+        ts = _entry_ts(entry)
+        if ts is None:
             continue
         method = entry.get("method")
-        if method == "sendRichMessage" and ts >= started:
-            return ("finalized", ts)
-        if method == "sendRichMessageDraft" \
+        if method == "sendRichMessage" \
+                and entry.get("finalizes") == draft_id:
+            finalized_ts = ts
+        elif method == "sendRichMessageDraft" \
                 and entry.get("draft_id") == draft_id:
-            text = (entry.get("text") or "").rstrip(".")
-            if any(text.startswith(t) for _, t in THINKING_LINES):
-                own_ts = ts if own_ts is None else max(own_ts, ts)
+            last_ts = ts if last_ts is None else max(last_ts, ts)
+            if entry.get("own") is True:
+                saw_own = True
             else:
-                return ("foreign", ts)
-    return ("own", own_ts) if own_ts is not None else ("none", None)
+                saw_foreign = True
+    if finalized_ts is not None:
+        return ("finalized", finalized_ts)
+    if saw_foreign:
+        return ("foreign", last_ts)
+    if saw_own:
+        return ("own", last_ts)
+    return ("none", None)
+
+
+def _read_draft_sidecar(runtime_dir, draft_id):
+    """The worker's last full draft text for this draft, as a
+    rich_message dict (mirrored by the helper on every
+    send_rich_draft to runtime/draft-last-<draft_id>.html plus a
+    .json meta sibling), or None when no mirror exists. The
+    guard phase re-sends this exact content, so the preview the
+    owner sees never regresses to a status line (finding 3)."""
+    base = os.path.join(runtime_dir, "draft-last-%s" % draft_id)
+    try:
+        with open(base + ".html", encoding="utf-8") as f:
+            content = f.read()
+    except OSError:
+        return None
+    if not content.strip():
+        return None
+    meta = {}
+    try:
+        with open(base + ".json", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            meta = loaded
+    except Exception:  # noqa: BLE001 - meta is optional
+        meta = {}
+    rich = {"markdown" if meta.get("markdown") else "html": content}
+    if meta.get("rtl", True):
+        rich["is_rtl"] = True
+    return rich
+
+
+def _cleanup_draft_sidecar(runtime_dir, draft_id):
+    for suffix in (".html", ".json"):
+        try:
+            os.unlink(os.path.join(
+                runtime_dir, "draft-last-%s%s" % (draft_id, suffix)))
+        except OSError:
+            pass
+
+
+def _prune_draft_sidecars(runtime_dir, now=None):
+    """Drop sidecar mirrors older than a day (an animator that
+    died before its cleanup must not leave them forever)."""
+    now = time.time() if now is None else now
+    try:
+        names = os.listdir(runtime_dir)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("draft-last-"):
+            continue
+        path = os.path.join(runtime_dir, name)
+        try:
+            if now - os.path.getmtime(path) > 86400:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+_active_animators = 0
+_active_animators_lock = threading.Lock()
+
+
+def _animator_enter():
+    global _active_animators
+    with _active_animators_lock:
+        _active_animators += 1
+
+
+def _animator_exit():
+    global _active_animators
+    with _active_animators_lock:
+        _active_animators = max(0, _active_animators - 1)
+
+
+def _phase_a_interval():
+    """Phase-A frame interval: ~1.5s, lengthened by the number
+    of animators currently running for this poller, so several
+    messages in flight do not crowd out the worker's sends
+    against the chat's rate budget (finding 9)."""
+    with _active_animators_lock:
+        count = max(1, _active_animators)
+    return 1.5 * count
+
+
+# Phase B (keepalive/guard): a frame goes out once the draft
+# has been silent this long. The preview dies at 30s from the
+# last write; 18s with a 2.5s poll leaves real margin (finding
+# 7 — the old 25s/5s pair left almost none).
+_KEEPALIVE_AFTER_SECS = 18
+_KEEPALIVE_POLL_SECS = 2.5
+_PHASE_A_CAP_SECS = 90
+_ANIMATOR_CAP_SECS = 600
+
+
+def _animator_send_frame(chat_id, draft_id, runtime_dir, started,
+                         guarding, status_html):
+    """Send one animator frame under the shared coordination
+    lock, re-checking the log state first (finding 2): a worker
+    write that landed after the caller's own check must never
+    be overwritten. In guard mode the frame re-sends the
+    worker's mirrored draft text; otherwise it is a status
+    frame. Returns "sent", "skip" (state changed / still
+    fresh), or "finalized". Raises whatever the send raised."""
+    with telegram.draft_coordination_lock(runtime_dir):
+        state, last_ts = _draft_log_state(
+            runtime_dir, chat_id, draft_id, started)
+        if state == "finalized":
+            return "finalized"
+        if state == "foreign" and not guarding:
+            return "skip"
+        if guarding and last_ts is not None \
+                and time.time() - last_ts < _KEEPALIVE_AFTER_SECS:
+            return "skip"
+        rich = _read_draft_sidecar(runtime_dir, draft_id) \
+            if guarding else None
+        if rich is None:
+            rich = {"html": status_html, "is_rtl": True}
+        with telegram.log_own_frames():
+            telegram.call("sendRichMessageDraft", {
+                "chat_id": chat_id,
+                "draft_id": draft_id,
+                "rich_message": rich,
+            }, timeout=10)
+        return "sent"
 
 
 def _animate_thinking(chat_id, draft_id, runtime_dir, log_path):
@@ -587,61 +772,111 @@ def _animate_thinking(chat_id, draft_id, runtime_dir, log_path):
     one long silent stretch (a big tool call) can outlive the
     draft's 30-second preview life and the bubble would vanish
     mid-work — so whenever the activity log shows no write to
-    this draft for 25 seconds, send one status frame to keep
-    the preview alive. Phase B stops the moment the worker
-    writes its own content into the draft, the final answer
-    lands, the message is handled, or a 600-second cap is hit
-    (the typing keeper's budget). Best-effort throughout: two
-    failed updates in a row stop it."""
+    this draft for 18 seconds, send one frame to keep the
+    preview alive. Once the worker has written its own content
+    the animator does NOT leave (finding 3): it switches to
+    guard mode and re-sends the worker's mirrored draft text
+    instead of a status line. Both phases run the same
+    log-state check, so a worker write that lands before its
+    ack is never overwritten by status dots (finding 8). The
+    animator stops when the turn's final send lands (tagged
+    with this draft id), the message is handled, or a
+    600-second cap is hit (the typing keeper's budget). The
+    loop body is fully guarded: a malformed log line or any
+    other error is logged and the loop continues — the thread
+    never dies silently (finding 6). Two failed sends in a row
+    stop it; a Telegram retry_after is honoured as a pause
+    (finding 9)."""
     key = f"{chat_id}:{draft_id}"
     started = time.time()
     frame = 0
     failures = 0
     acked = False
-    while True:
-        now = time.time()
-        if _handled_only(runtime_dir, key):
-            return
-        if not acked:
-            if now > started + 90:
-                return
-            if _ack_or_handled(runtime_dir, key):
-                acked = True
-                continue
-            time.sleep(1.5)
-        else:
-            if now > started + 600:
-                return
-            time.sleep(5)
-            if _handled_only(runtime_dir, key):
-                return
-            state, last_ts = _draft_log_state(
-                runtime_dir, chat_id, draft_id, started)
-            if state in ("foreign", "finalized"):
-                return
-            if last_ts is not None \
-                    and time.time() - last_ts < 25:
-                continue
-        dots = _THINKING_FRAMES[frame % len(_THINKING_FRAMES)]
-        frame += 1
-        elapsed = time.time() - started
-        try:
-            telegram.call("sendRichMessageDraft", {
-                "chat_id": chat_id,
-                "draft_id": draft_id,
-                "rich_message": {
-                    "html": _thinking_html(dots, elapsed),
-                    "is_rtl": True,
-                },
-            }, timeout=10)
-            failures = 0
-        except Exception as exc:  # noqa: BLE001 - best-effort
-            failures += 1
-            if failures >= 2:
+    guarding = False
+    _animator_enter()
+    try:
+        while True:
+            try:
+                if _handled_only(runtime_dir, key):
+                    return
+                now = time.time()
+                if now > started + _ANIMATOR_CAP_SECS:
+                    return
+                if not acked:
+                    if _ack_or_handled(runtime_dir, key):
+                        acked = True
+                        continue
+                    if now > started + _PHASE_A_CAP_SECS:
+                        # Finding 8: never vanish silently — a
+                        # slow or dead wake leaves a trace.
+                        log_line(
+                            log_path,
+                            f"thinking animation gave up for {key}: "
+                            "no ack within 90s and message not "
+                            "handled")
+                        return
+                state, last_ts = _draft_log_state(
+                    runtime_dir, chat_id, draft_id, started)
+                if state == "finalized":
+                    return
+                if state == "foreign":
+                    # The worker owns the draft (it may have
+                    # written before its ack): guard it, never
+                    # overwrite it with status dots.
+                    guarding = True
+                    acked = True
+                if not acked:
+                    # Phase A: breathe on the phase-A cadence.
+                    time.sleep(_phase_a_interval())
+                    if _handled_only(runtime_dir, key):
+                        return
+                    dots = _THINKING_FRAMES[
+                        frame % len(_THINKING_FRAMES)]
+                    frame += 1
+                    status = _thinking_html(
+                        dots, time.time() - started)
+                    outcome = _animator_send_frame(
+                        chat_id, draft_id, runtime_dir, started,
+                        guarding=False, status_html=status)
+                    if outcome == "finalized":
+                        return
+                    failures = 0
+                    continue
+                # Phase B / guard: send only once the draft has
+                # been silent past the keepalive threshold.
+                if last_ts is not None \
+                        and time.time() - last_ts < _KEEPALIVE_AFTER_SECS:
+                    time.sleep(_KEEPALIVE_POLL_SECS)
+                    continue
+                dots = _THINKING_FRAMES[frame % len(_THINKING_FRAMES)]
+                frame += 1
+                status = _thinking_html(dots, time.time() - started)
+                outcome = _animator_send_frame(
+                    chat_id, draft_id, runtime_dir, started,
+                    guarding=guarding, status_html=status)
+                if outcome == "finalized":
+                    return
+                failures = 0
+                time.sleep(_KEEPALIVE_POLL_SECS)
+            except Exception as exc:  # noqa: BLE001 - never die silently
+                retry_after = telegram.http_retry_after(exc)
+                if retry_after is not None:
+                    # Finding 9: honour Telegram's pause.
+                    failures = 0
+                    time.sleep(min(max(retry_after, 1), 30))
+                    continue
+                failures += 1
+                if failures >= 2:
+                    log_line(log_path,
+                             f"thinking animation stopped for {key}: "
+                             f"{exc}")
+                    return
                 log_line(log_path,
-                         f"thinking animation stopped for {key}: "
-                         f"{exc}")
-                return
+                         f"thinking animator error for {key}: {exc}")
+                time.sleep(2)
+    finally:
+        _animator_exit()
+        _cleanup_draft_sidecar(runtime_dir, draft_id)
 
 
 def signal_message(chat_id, message_id, runtime_dir, log_path,
@@ -664,22 +899,26 @@ def signal_message(chat_id, message_id, runtime_dir, log_path,
     except Exception as exc:  # noqa: BLE001 - best-effort signal
         log_line(log_path, f"read receipt failed for {key}: {exc}")
     if with_placeholder:
-        # First choice: a rich draft carrying the draft-only
-        # <tg-thinking> block — the animated thinking effect AI
-        # bots use. The worker streams into this same draft_id
-        # and finalizes with sendRichMessage. Drafts are 30s
-        # previews, so if the draft call fails we fall back to a
-        # real placeholder message the worker edits in place.
+        # First choice: a rich draft carrying the thinking
+        # status lines (see THINKING_LINES). The worker streams
+        # into this same draft_id and finalizes with
+        # sendRichMessage. Drafts are 30s previews, so if the
+        # draft call fails we fall back to a real placeholder
+        # message the worker edits in place.
         drafted = False
         try:
-            telegram.call("sendRichMessageDraft", {
-                "chat_id": chat_id,
-                "draft_id": message_id,
-                "rich_message": {
-                    "html": _thinking_html("..."),
-                    "is_rtl": True,
-                },
-            }, timeout=10)
+            # An own frame: the activity log tags it with the
+            # explicit own flag, so the animator never mistakes
+            # it for worker content (finding 5).
+            with telegram.log_own_frames():
+                telegram.call("sendRichMessageDraft", {
+                    "chat_id": chat_id,
+                    "draft_id": message_id,
+                    "rich_message": {
+                        "html": _thinking_html("..."),
+                        "is_rtl": True,
+                    },
+                }, timeout=10)
             drafted = True
             _record_placeholder(runtime_dir, key,
                                 {"draft_id": message_id}, log_path)
@@ -814,6 +1053,21 @@ def signal_target(payload, owner_chat_id):
     return chat_id, message_id
 
 
+def _pin_bridge_dir(runtime_dir):
+    """Pin BRIDGE_DIR to the resolved runtime dir. The
+    transport layer (bin/telegram.py) resolves its runtime from
+    BRIDGE_DIR, and the animator's activity log and coordination
+    lock follow it — so if a manual restart runs the poller
+    with --runtime-dir X but BRIDGE_DIR unset (or pointing
+    elsewhere), the log and lock split away from the poller's
+    own runtime: the animator goes blind to its own frames and
+    the lock stops excluding the worker. main() therefore
+    forces the env var to the resolved --runtime-dir, so the
+    two can never disagree."""
+    os.environ["BRIDGE_DIR"] = runtime_dir
+    return runtime_dir
+
+
 def main():
     os.umask(0o077)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -853,6 +1107,7 @@ def main():
     inbox_path = os.path.abspath(args.inbox)
     log_path = os.path.abspath(args.log)
     runtime_dir = os.path.abspath(args.runtime_dir or SCRIPT_DIR)
+    _pin_bridge_dir(runtime_dir)
     seen_path = os.path.abspath(args.seen) if args.seen else None
     heartbeat_path = os.path.join(runtime_dir, "poller-state.json")
     handled_path = os.path.join(runtime_dir, "handled.txt")
@@ -1001,7 +1256,7 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
             write_heartbeat(heartbeat_path, heartbeat)
             updates = result.get("result") or []
             if not updates:
-                # Long polling normally blocks ~50s, so an instant
+                # Long polling normally blocks ~10s, so an instant
                 # empty return means the server is misbehaving (or
                 # the call is mocked). Enforce a minimum cycle time
                 # so the poller never busy-loops.

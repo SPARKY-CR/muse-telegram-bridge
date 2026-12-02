@@ -6,7 +6,10 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "poller"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bin"))
@@ -572,6 +575,264 @@ class TestHeartbeatDeadline(unittest.TestCase):
                 poller._stop.set()
                 thread.join(timeout=2)
                 poller._stop.clear()
+
+
+OWNER = 111111111
+
+
+def _write_log(runtime, entries):
+    with open(os.path.join(runtime, "draft-updates.jsonl"),
+              "w", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+class TestDraftLogState(unittest.TestCase):
+    """The animator's view of the activity log (Claude review
+    findings 1, 5, 6)."""
+
+    def test_finalized_requires_the_matching_draft_id(self):
+        # Finding 1: an unrelated sendRichMessage in the same
+        # chat must NOT finalize this draft; only a send whose
+        # log entry carries finalizes == this draft id does.
+        with tempfile.TemporaryDirectory() as d:
+            started = time.time() - 5
+            _write_log(d, [
+                {"ts": time.time(), "src": "api",
+                 "method": "sendRichMessage", "chat_id": OWNER,
+                 "sent_message_id": 900},
+                {"ts": time.time(), "src": "api",
+                 "method": "sendRichMessage", "chat_id": OWNER,
+                 "finalizes": 777, "sent_message_id": 901},
+            ])
+            state, _ = poller._draft_log_state(d, OWNER, 4242, started)
+            self.assertNotEqual(state, "finalized")
+            _write_log(d, [
+                {"ts": time.time(), "src": "api",
+                 "method": "sendRichMessage", "chat_id": OWNER,
+                 "finalizes": 4242, "sent_message_id": 902},
+            ])
+            state, _ = poller._draft_log_state(d, OWNER, 4242, started)
+            self.assertEqual(state, "finalized")
+
+    def test_worker_text_is_foreign_even_if_it_looks_like_a_status(self):
+        # Finding 5: classification is by the explicit own flag,
+        # never by matching message text — a worker answer that
+        # begins with a status line is still worker content.
+        with tempfile.TemporaryDirectory() as d:
+            started = time.time() - 5
+            _write_log(d, [
+                {"ts": time.time(), "src": "api",
+                 "method": "sendRichMessageDraft", "chat_id": OWNER,
+                 "draft_id": 4242,
+                 "text": "دارم جواب رو آماده می‌کنم — جواب واقعی"},
+            ])
+            state, _ = poller._draft_log_state(d, OWNER, 4242, started)
+            self.assertEqual(state, "foreign")
+            _write_log(d, [
+                {"ts": time.time(), "src": "api",
+                 "method": "sendRichMessageDraft", "chat_id": OWNER,
+                 "draft_id": 4242, "own": True},
+            ])
+            state, _ = poller._draft_log_state(d, OWNER, 4242, started)
+            self.assertEqual(state, "own")
+
+    def test_malformed_log_lines_never_crash(self):
+        # Finding 6: invalid UTF-8, non-dict JSON and garbage
+        # lines are skipped; a valid entry after them still
+        # parses.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "draft-updates.jsonl")
+            with open(path, "wb") as f:
+                f.write(b"\xff\xfe broken bytes\n")
+                f.write(b"[1, 2, 3]\n")
+                f.write(b"not json at all\n")
+                f.write(json.dumps({
+                    "ts": time.time(), "src": "api",
+                    "method": "sendRichMessageDraft",
+                    "chat_id": OWNER, "draft_id": 4242,
+                    "own": True}).encode("utf-8") + b"\n")
+            state, _ = poller._draft_log_state(
+                d, OWNER, 4242, time.time() - 5)
+            self.assertEqual(state, "own")
+
+    def test_log_reader_reads_only_the_tail(self):
+        # Finding 6 (perf): the reader seeks from the end
+        # instead of readlines() of the whole file.
+        with tempfile.TemporaryDirectory() as d:
+            entries = [{"ts": time.time(), "src": "api",
+                        "method": "sendMessage", "chat_id": OWNER,
+                        "pad": "x" * 100} for _ in range(50)]
+            _write_log(d, entries)
+            tail = poller._read_draft_log_entries(d, tail_bytes=300)
+            self.assertLess(len(tail), 10)
+            self.assertTrue(all(isinstance(e, dict) for e in tail))
+
+
+class TestAnimator(unittest.TestCase):
+    """The thinking-draft animator (findings 2, 3, 7, 8, 9).
+    telegram.call is mocked; no network happens."""
+
+    def _run_animator(self, runtime, draft_id=4242):
+        calls = []
+
+        def fake_call(method, params=None, timeout=30, **kw):
+            calls.append((method, params))
+            return {"ok": True, "result": True}
+
+        patcher = mock.patch.object(poller.telegram, "call", fake_call)
+        patcher.start()
+        log_path = os.path.join(runtime, "poller.log")
+        thread = threading.Thread(
+            target=poller._animate_thinking,
+            args=(OWNER, draft_id, runtime, log_path), daemon=True)
+        thread.start()
+        return thread, calls, patcher, log_path
+
+    def _mark_handled(self, runtime, key, delay=0.0):
+        def write():
+            if delay:
+                time.sleep(delay)
+            with open(os.path.join(runtime, "handled.txt"),
+                      "a", encoding="utf-8") as f:
+                f.write(key + "\n")
+        threading.Thread(target=write, daemon=True).start()
+
+    def test_animator_never_overwrites_worker_content(self):
+        # Findings 8+3: a worker write that lands BEFORE the ack
+        # switches the animator to guard mode — it must not send
+        # status dots over the worker's text.
+        with tempfile.TemporaryDirectory() as d:
+            _write_log(d, [
+                {"ts": time.time() + 5, "src": "api",
+                 "method": "sendRichMessageDraft", "chat_id": OWNER,
+                 "draft_id": 4242, "text_len": 42},
+            ])
+            thread, calls, patcher, _log = self._run_animator(d)
+            try:
+                self._mark_handled(d, f"{OWNER}:4242", delay=1.0)
+                thread.join(timeout=15)
+            finally:
+                patcher.stop()
+            self.assertFalse(thread.is_alive())
+            draft_sends = [c for c in calls
+                           if c[0] == "sendRichMessageDraft"]
+            self.assertEqual(draft_sends, [])
+
+    def test_guard_resends_the_workers_own_draft_text(self):
+        # Finding 3: after the worker's first write the animator
+        # keeps guarding — when the draft goes stale it re-sends
+        # the worker's mirrored text, not a status line.
+        with tempfile.TemporaryDirectory() as d:
+            worker_html = "<p>نیمه‌ی جواب کاربر</p>"
+            with open(os.path.join(d, "draft-last-4242.html"),
+                      "w", encoding="utf-8") as f:
+                f.write(worker_html)
+            with open(os.path.join(d, "draft-last-4242.json"),
+                      "w", encoding="utf-8") as f:
+                json.dump({"rtl": True, "markdown": False}, f)
+            with open(os.path.join(d, "handled.txt.ack"),
+                      "w", encoding="utf-8") as f:
+                f.write(f"{OWNER}:4242 {time.time()}\n")
+            _write_log(d, [
+                {"ts": time.time() - 19, "src": "api",
+                 "method": "sendRichMessageDraft", "chat_id": OWNER,
+                 "draft_id": 4242, "text_len": 20},
+            ])
+            thread, calls, patcher, _log = self._run_animator(d)
+            try:
+                deadline = time.time() + 10
+                while time.time() < deadline and not calls:
+                    time.sleep(0.1)
+                self._mark_handled(d, f"{OWNER}:4242")
+                thread.join(timeout=15)
+            finally:
+                patcher.stop()
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(calls, "guard never re-sent the draft")
+            sent_rich = calls[0][1]["rich_message"]
+            self.assertEqual(sent_rich.get("html"), worker_html)
+
+    def test_keepalive_fires_at_18s_silence_not_25s(self):
+        # Finding 7: an acked draft silent for 19s is already
+        # due a keepalive frame (the old 25s threshold left
+        # almost no margin before the 30s preview expiry).
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "handled.txt.ack"),
+                      "w", encoding="utf-8") as f:
+                f.write(f"{OWNER}:4242 {time.time()}\n")
+            _write_log(d, [
+                {"ts": time.time() - 19, "src": "api",
+                 "method": "sendRichMessageDraft", "chat_id": OWNER,
+                 "draft_id": 4242, "own": True},
+            ])
+            thread, calls, patcher, _log = self._run_animator(d)
+            try:
+                deadline = time.time() + 10
+                while time.time() < deadline and not calls:
+                    time.sleep(0.1)
+                self._mark_handled(d, f"{OWNER}:4242")
+                thread.join(timeout=15)
+            finally:
+                patcher.stop()
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(
+                calls, "no keepalive frame for a 19s-silent draft")
+
+    def test_phase_a_give_up_leaves_a_trace(self):
+        # Finding 8: hitting the phase-A cap with no ack and no
+        # handled mark logs a trace instead of vanishing.
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(poller, "_PHASE_A_CAP_SECS", 0.5):
+                thread, _calls, patcher, log_path = \
+                    self._run_animator(d)
+                try:
+                    thread.join(timeout=15)
+                finally:
+                    patcher.stop()
+            self.assertFalse(thread.is_alive())
+            with open(log_path, encoding="utf-8") as f:
+                self.assertIn("gave up", f.read())
+
+    def test_phase_a_interval_grows_with_animator_count(self):
+        # Finding 9: concurrent animators slow each other down.
+        self.assertEqual(poller._phase_a_interval(), 1.5)
+        poller._animator_enter()
+        poller._animator_enter()
+        try:
+            self.assertEqual(poller._phase_a_interval(), 3.0)
+        finally:
+            poller._animator_exit()
+            poller._animator_exit()
+        self.assertEqual(poller._phase_a_interval(), 1.5)
+
+
+class TestBridgeDirPin(unittest.TestCase):
+    """Round 2 fold-in: main() pins BRIDGE_DIR to the resolved
+    --runtime-dir, so the transport layer's runtime (activity
+    log + coordination lock) can never split away from the
+    poller's own runtime on a manual restart that forgot to
+    export BRIDGE_DIR (or exported a different one)."""
+
+    def test_pin_overrides_a_conflicting_env(self):
+        with mock.patch.dict(os.environ,
+                             {"BRIDGE_DIR": "/somewhere/else"}):
+            poller._pin_bridge_dir("/bridge/runtime")
+            self.assertEqual(os.environ["BRIDGE_DIR"],
+                             "/bridge/runtime")
+
+    def test_pin_sets_env_when_unset(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            poller._pin_bridge_dir("/bridge/runtime")
+            self.assertEqual(os.environ["BRIDGE_DIR"],
+                             "/bridge/runtime")
+
+    def test_main_calls_the_pin(self):
+        # The pin only helps if main() actually applies it to
+        # the resolved runtime dir.
+        import inspect
+        src = inspect.getsource(poller.main)
+        self.assertIn("_pin_bridge_dir(runtime_dir)", src)
 
 
 if __name__ == "__main__":

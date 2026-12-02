@@ -7,8 +7,10 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
+from contextlib import redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bin"))
@@ -1489,6 +1491,301 @@ class TestAckCli(unittest.TestCase):
             self.assertEqual(code, 0)
             acks = bc.load_acks(ack_file)
             self.assertIn("123:456", acks)
+
+
+class TestDraftLog(TelegramTestCase):
+    """The transport activity log (findings 1, 2, 5) and the
+    draft sidecar mirror (finding 3). BRIDGE_DIR points at the
+    test's temp dir, so the log lands there."""
+
+    def setUp(self):
+        super().setUp()
+        self.runtime = os.path.join(self.tmp.name, "runtime")
+        os.makedirs(self.runtime)
+        self.patch_bridge = mock.patch.dict(
+            os.environ, {"BRIDGE_DIR": self.runtime})
+        self.patch_bridge.start()
+
+    def tearDown(self):
+        self.patch_bridge.stop()
+        super().tearDown()
+
+    def _entries(self):
+        path = os.path.join(self.runtime, "draft-updates.jsonl")
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_log_entry_stores_no_text_only_length_and_epoch_ts(self):
+        # Finding 5 + low item: no message text in the log, an
+        # epoch-float timestamp, and a numeric length instead.
+        telegram._log_api_call(
+            "sendMessage",
+            {"chat_id": 111111111, "text": "SECRET-OWNER-TEXT"},
+            {"ok": True, "result": {"message_id": 3}})
+        with open(os.path.join(self.runtime, "draft-updates.jsonl"),
+                  encoding="utf-8") as f:
+            raw = f.read()
+        self.assertNotIn("SECRET-OWNER-TEXT", raw)
+        entry = json.loads(raw)
+        self.assertNotIn("text", entry)
+        self.assertEqual(entry["text_len"], len("SECRET-OWNER-TEXT"))
+        self.assertIsInstance(entry["ts"], float)
+
+    def test_log_own_flag_comes_from_the_context(self):
+        # Finding 5: animator frames are tagged explicitly.
+        with telegram.log_own_frames():
+            telegram._log_api_call(
+                "sendRichMessageDraft",
+                {"chat_id": 111111111, "draft_id": 9,
+                 "rich_message": {"html": "<p>x</p>"}},
+                {"ok": True, "result": True})
+        telegram._log_api_call(
+            "sendRichMessageDraft",
+            {"chat_id": 111111111, "draft_id": 9,
+             "rich_message": {"html": "<p>y</p>"}},
+            {"ok": True, "result": True})
+        entries = self._entries()
+        self.assertEqual(entries[0].get("own"), True)
+        self.assertNotIn("own", entries[1])
+
+    def test_log_finalizes_field(self):
+        # Finding 1: a final send records which draft it closes.
+        telegram._log_api_call(
+            "sendRichMessage",
+            {"chat_id": 111111111,
+             "rich_message": {"html": "<p>done</p>"}},
+            {"ok": True, "result": {"message_id": 10}},
+            finalizes=4242)
+        self.assertEqual(self._entries()[0]["finalizes"], 4242)
+
+    def test_log_rotates_past_the_cap(self):
+        with mock.patch.object(telegram, "DRAFT_LOG_MAX_BYTES", 300):
+            for i in range(30):
+                telegram._log_api_call(
+                    "sendMessage",
+                    {"chat_id": 111111111, "text": "x" * 40},
+                    {"ok": True, "result": {"message_id": i}})
+        self.assertTrue(os.path.exists(
+            os.path.join(self.runtime, "draft-updates.jsonl.1")))
+
+    def test_send_rich_passes_finalizes_to_the_transport(self):
+        seen = {}
+
+        def fake_call(method, params=None, timeout=30, finalizes=None):
+            seen["finalizes"] = finalizes
+            return {"ok": True, "result": {"message_id": 1}}
+
+        with mock.patch.object(telegram, "call", fake_call):
+            telegram.send_rich(111111111, "<p>x</p>", draft_id=9)
+        self.assertEqual(seen["finalizes"], 9)
+
+    def test_send_rich_draft_mirrors_the_sidecar(self):
+        # Finding 3: the guard phase re-sends this mirror.
+        with mock.patch.object(
+                telegram, "call",
+                return_value={"ok": True, "result": True}):
+            telegram.send_rich_draft(
+                111111111, 9, "<p>partial</p>", rtl=True)
+        with open(os.path.join(self.runtime, "draft-last-9.html"),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "<p>partial</p>")
+        with open(os.path.join(self.runtime, "draft-last-9.json"),
+                  encoding="utf-8") as f:
+            meta = json.load(f)
+        self.assertEqual(meta, {"rtl": True, "markdown": False})
+
+    def test_draft_lock_is_held_during_the_http_call(self):
+        # Finding 2: while call() is inside the HTTP request for
+        # a rich send, the shared draft lock is contended; after
+        # the call it is free again.
+        lock_path = os.path.join(self.runtime, "draft.lock")
+        contended = []
+
+        def try_lock():
+            import fcntl
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return False
+                except BlockingIOError:
+                    return True
+            finally:
+                os.close(fd)
+
+        response = mock.MagicMock()
+        response.read.side_effect = [
+            json.dumps({"ok": True,
+                        "result": {"message_id": 1}}).encode("utf-8"),
+            b""]
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        opener = mock.MagicMock()
+
+        def open_during_lock(request, timeout=None):
+            contended.append(try_lock())
+            return response
+
+        opener.open.side_effect = open_during_lock
+        with mock.patch.object(urllib.request, "build_opener",
+                               return_value=opener):
+            telegram.call("sendRichMessage", {
+                "chat_id": 111111111,
+                "rich_message": {"html": "<p>x</p>"}})
+        self.assertEqual(contended, [True])
+        self.assertFalse(try_lock())
+
+    def test_draft_lock_is_reentrant_in_one_thread(self):
+        # The animator holds the lock across decide->send while
+        # its send goes through call(), which locks again.
+        done = []
+
+        def nest():
+            with telegram.draft_coordination_lock(self.runtime):
+                with telegram.draft_coordination_lock(self.runtime):
+                    done.append(True)
+
+        thread = threading.Thread(target=nest, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        self.assertEqual(done, [True])
+
+
+class TestFastLaneHelpers(TelegramTestCase):
+    """Stage 2: turn_begin / reply collapse the worker's helper
+    calls without weakening the handled discipline."""
+
+    def setUp(self):
+        super().setUp()
+        self.runtime = os.path.join(self.tmp.name, "runtime")
+        os.makedirs(self.runtime)
+        self.patch_bridge = mock.patch.dict(
+            os.environ, {"BRIDGE_DIR": self.runtime})
+        self.patch_bridge.start()
+
+    def tearDown(self):
+        self.patch_bridge.stop()
+        super().tearDown()
+
+    def _handled_keys(self):
+        path = os.path.join(self.runtime, "handled.txt")
+        if not os.path.exists(path):
+            return set()
+        with open(path, encoding="utf-8") as f:
+            return {line.strip() for line in f if line.strip()}
+
+    def test_turn_begin_acks_and_returns_settings(self):
+        out = telegram.turn_begin("111111111:5")
+        self.assertTrue(out["acked"])
+        self.assertEqual(out["settings"],
+                         {"mode": "short", "locked": False})
+        import bridge_common as bc
+        acks = bc.load_acks(os.path.join(self.runtime,
+                                         "handled.txt.ack"))
+        self.assertIn("111111111:5", acks)
+
+    def test_reply_sends_rich_and_marks_handled(self):
+        seen = {}
+
+        def fake_rich(chat_id, text, **kw):
+            seen.update(kw)
+            seen["chat_id"] = chat_id
+            return {"ok": True, "result": {"message_id": 8}}
+
+        with mock.patch.object(telegram, "send_rich", fake_rich), \
+                mock.patch.object(telegram, "send_text") as plain:
+            out = telegram.reply("111111111:5", "<p>hi</p>", rtl=True)
+        self.assertTrue(out["sent"])
+        self.assertFalse(out["fallback"])
+        self.assertTrue(out["handled"])
+        self.assertEqual(seen["draft_id"], 5)
+        self.assertEqual(seen["reply_to"], 5)
+        plain.assert_not_called()
+        self.assertIn("111111111:5", self._handled_keys())
+
+    def test_reply_falls_back_and_still_marks_handled(self):
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("rich send failed")
+
+        with mock.patch.object(telegram, "send_rich", boom), \
+                mock.patch.object(
+                    telegram, "send_text",
+                    return_value=[{"ok": True}]) as plain:
+            out = telegram.reply("111111111:5", "<p>hi</p>")
+        self.assertFalse(out["sent"])
+        self.assertTrue(out["fallback"])
+        self.assertTrue(out["handled"])
+        plain.assert_called_once()
+        self.assertIn("111111111:5", self._handled_keys())
+
+    def test_reply_marks_handled_when_every_send_fails(self):
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("all sends failed")
+
+        with mock.patch.object(telegram, "send_rich", boom), \
+                mock.patch.object(telegram, "send_text", boom):
+            out = telegram.reply("111111111:5", "<p>hi</p>")
+        self.assertFalse(out["sent"])
+        self.assertFalse(out["fallback"])
+        self.assertTrue(out["handled"])
+        self.assertIn("fallback failed", out["error"])
+        self.assertIn("111111111:5", self._handled_keys())
+
+    def test_reply_fallback_marks_truncation(self):
+        # Round 2 fold-in: the plain fallback cut at 1000 chars
+        # must say so — a silent cut reads as a complete answer.
+        captured = {}
+
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("rich send failed")
+
+        def fake_plain(chat_id, text, **kw):
+            captured["text"] = text
+            return [{"ok": True}]
+
+        with mock.patch.object(telegram, "send_rich", boom), \
+                mock.patch.object(telegram, "send_text", fake_plain):
+            out = telegram.reply(
+                "111111111:5", "<p>" + "word " * 400 + "</p>")
+        self.assertTrue(out["fallback"])
+        self.assertTrue(captured["text"].endswith("(…)"))
+        self.assertEqual(len(captured["text"]), 1000 + len("(…)"))
+
+    def _run_reply_cli(self, rich, plain):
+        buf = io.StringIO()
+        with mock.patch.dict(
+                os.environ,
+                {"TELEGRAM_ALLOWED_CHAT_IDS": "111111111"}), \
+                mock.patch.object(telegram, "send_rich", rich), \
+                mock.patch.object(telegram, "send_text", plain), \
+                redirect_stdout(buf):
+            code = telegram.main(["reply", "111111111:5", "<p>hi</p>"])
+        return code, json.loads(buf.getvalue())
+
+    def test_reply_cli_not_ok_when_nothing_was_sent(self):
+        # Round 2 fold-in: the CLI used to print ok:true even
+        # when both the rich send and the plain fallback failed.
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("all sends failed")
+
+        code, result = self._run_reply_cli(boom, boom)
+        self.assertEqual(code, 1)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["result"]["sent"])
+        self.assertFalse(result["result"]["fallback"])
+        # The key is still marked handled — that part is spec.
+        self.assertTrue(result["result"]["handled"])
+        self.assertIn("111111111:5", self._handled_keys())
+
+    def test_reply_cli_ok_when_fallback_delivers(self):
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("rich send failed")
+
+        code, result = self._run_reply_cli(
+            boom, lambda chat_id, text, **kw: [{"ok": True}])
+        self.assertEqual(code, 0)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["result"]["fallback"])
 
 
 if __name__ == "__main__":

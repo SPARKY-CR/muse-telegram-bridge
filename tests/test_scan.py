@@ -846,5 +846,181 @@ class TestV3MigrationFixtures(ScanTestCase):
         self.assertEqual(payload["new_messages"], [])
 
 
+class TestThinkingDraftId(ScanTestCase):
+    """Finding 4: a typed private turn always carries its
+    thinking draft id (= its message id), whether or not the
+    poller's placeholders.json write beat this scan."""
+
+    def test_typed_turn_carries_draft_id_without_placeholders(self):
+        self._append(_msg(1, message_id=42))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["thinking_draft_id"], 42)
+
+    def test_recorded_draft_id_is_kept(self):
+        with open(os.path.join(self.tmp.name, "placeholders.json"),
+                  "w") as f:
+            json.dump({f"{OWNER}:42": {"draft_id": 42}}, f)
+        self._append(_msg(1, message_id=42))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["thinking_draft_id"], 42)
+
+    def test_fallback_placeholder_wins_over_draft_id(self):
+        # The poller's draft call failed and it sent a real
+        # placeholder instead: the worker must edit THAT message,
+        # so no draft id is stamped.
+        with open(os.path.join(self.tmp.name, "placeholders.json"),
+                  "w") as f:
+            json.dump({f"{OWNER}:42": {"placeholder_message_id": 77}}, f)
+        self._append(_msg(1, message_id=42))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["placeholder_message_id"], 77)
+        self.assertNotIn("thinking_draft_id", entry)
+
+
+class TestSettingsAndFastLane(ScanTestCase):
+    """Stage 2: entries carry the effective settings, and the
+    scan alone decides fast_lane eligibility."""
+
+    def test_entries_and_payload_carry_settings(self):
+        with open(os.path.join(self.tmp.name, "settings.json"),
+                  "w") as f:
+            json.dump({"locked": True, "mode": "deep"}, f)
+        self._append(_msg(1))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["locked"], True)
+        self.assertEqual(entry["mode"], "deep")
+        self.assertEqual(payload["locked"], True)
+        self.assertEqual(payload["mode"], "deep")
+
+    def test_settings_default_when_file_missing(self):
+        self._append(_msg(1))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["locked"], False)
+        self.assertEqual(entry["mode"], "short")
+
+    def test_fast_lane_for_a_lone_plain_message(self):
+        self._append(_msg(1))
+        payload = self._scan()
+        self.assertEqual(
+            payload["new_messages"][0].get("fast_lane"), True)
+
+    def test_no_fast_lane_for_two_messages(self):
+        self._append(_msg(1), _msg(2))
+        payload = self._scan()
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_for_a_command(self):
+        self._append(_msg(1, text="/status"))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["command_class"], "command")
+        self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_for_a_photo(self):
+        upd = _msg(1)
+        upd["message"].pop("text")
+        upd["message"]["photo"] = [{"file_id": "ph1"}]
+        self._append(upd)
+        payload = self._scan()
+        self.assertNotIn("fast_lane", payload["new_messages"][0])
+
+    def test_no_fast_lane_on_redelivery(self):
+        self._append(_msg(1))
+        first = self._scan()
+        self.assertEqual(
+            first["new_messages"][0].get("fast_lane"), True)
+        # Not handled: the retry re-wakes it (retry_after=0 makes
+        # the backoff elapse at once), and a redelivery is never
+        # a fast-lane turn — the stale stamp must not survive.
+        second = self._scan(retry_after=0)
+        entry = second["new_messages"][0]
+        self.assertEqual(entry.get("redelivery"), True)
+        self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_with_fallback_placeholder(self):
+        # B1: the poller sent a real placeholder for this turn
+        # (its draft call failed at claim time). The record
+        # carries a draft id too, so ONLY the placeholder
+        # condition can keep this off the fast lane: the
+        # fast-lane reply sends a NEW message and never edits
+        # the placeholder, so the owner would see two messages.
+        with open(os.path.join(self.tmp.name, "placeholders.json"),
+                  "w") as f:
+            json.dump({f"{OWNER}:42": {"placeholder_message_id": 9999,
+                                       "draft_id": 42}}, f)
+        self._append(_msg(1, message_id=42))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["placeholder_message_id"], 9999)
+        self.assertEqual(entry["thinking_draft_id"], 42)
+        self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_in_group_chat(self):
+        # B1: drafts are private-only, so a group turn must
+        # never take the fast lane — even when a draft id was
+        # somehow recorded for it, ONLY the private-chat
+        # condition keeps it off.
+        with open(os.path.join(self.tmp.name, "placeholders.json"),
+                  "w") as f:
+            json.dump({"-100123:1": {"draft_id": 1}}, f)
+        upd = _msg(1)
+        upd["message"]["chat"] = {"id": -100123, "type": "group"}
+        self._append(upd)
+        payload = self._scan(allow_groups=True)
+        entry = payload["new_messages"][0]
+        self.assertEqual(entry["chat_type"], "group")
+        self.assertEqual(entry["thinking_draft_id"], 1)
+        self.assertNotIn("fast_lane", entry)
+
+    def test_fast_lane_never_written_to_pending(self):
+        # B2, layer (a): the stamp is a per-wake decision on a
+        # copy. The pending entry for the same message must not
+        # carry it, or it would survive into a redelivery.
+        self._append(_msg(1))
+        payload = self._scan()
+        self.assertEqual(
+            payload["new_messages"][0].get("fast_lane"), True)
+        with open(self.pending) as f:
+            raw = f.read()
+        self.assertNotIn("fast_lane", raw)
+        with open(self.pending) as f:
+            stored = json.load(f)
+        entry = stored["entries"]["1"]
+        self.assertNotIn("fast_lane", entry["payload"])
+
+    def test_no_fast_lane_on_redelivered_entry_in_multi_entry_wake(self):
+        # B2, layer (b): a pending.json written by older code
+        # may already hold a persisted stamp. In a multi-entry
+        # wake the single-entry cleanup never runs, so the
+        # redelivery itself must strip the stamp at creation —
+        # otherwise the worker skips the redelivery check and
+        # can answer twice.
+        self._append(_msg(1))
+        first = self._scan()
+        self.assertEqual(
+            first["new_messages"][0].get("fast_lane"), True)
+        # Simulate the pre-fix persisted stamp.
+        with open(self.pending) as f:
+            stored = json.load(f)
+        stored["entries"]["1"]["payload"]["fast_lane"] = True
+        with open(self.pending, "w") as f:
+            json.dump(stored, f)
+        self._append(_msg(2))
+        second = self._scan(retry_after=0)
+        self.assertEqual(len(second["new_messages"]), 2)
+        redelivered = [e for e in second["new_messages"]
+                       if e.get("redelivery")]
+        self.assertEqual(len(redelivered), 1)
+        self.assertNotIn("fast_lane", redelivered[0])
+        for entry in second["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -340,6 +340,90 @@ MUTATIONS = [
      "                    os.unlink(path)",
      "test_telegram.TestVoiceReply."
      "test_voice_reply_piper_failure_cleans_up"),
+    ("F1: finalized is scoped to the draft id",
+     "poller/poller.py",
+     '        if method == "sendRichMessage" \\\n'
+     '                and entry.get("finalizes") == draft_id:',
+     '        if method == "sendRichMessage":',
+     "test_poller.TestDraftLogState."
+     "test_finalized_requires_the_matching_draft_id"),
+    ("F5: own frames are matched by flag, not text",
+     "poller/poller.py",
+     '            if entry.get("own") is True:',
+     '            if False:  # entry.get("own") is True',
+     "test_poller.TestDraftLogState."
+     "test_worker_text_is_foreign_even_if_it_looks_like_a_status"),
+    ("F5: the activity log stores no message text",
+     "bin/telegram.py",
+     '        fields["text_len"] = len(str(text))',
+     '        fields["text"] = str(text)',
+     "test_telegram.TestDraftLog."
+     "test_log_entry_stores_no_text_only_length_and_epoch_ts"),
+    ("F6: non-dict log lines are skipped, never fatal",
+     "poller/poller.py",
+     '        if isinstance(entry, dict):\n'
+     '            entries.append(entry)',
+     '        entries.append(entry)',
+     "test_poller.TestDraftLogState."
+     "test_malformed_log_lines_never_crash"),
+    ("F4: typed turns always carry their draft id",
+     "poller/scan_inbox.py",
+     '            payload["thinking_draft_id"] = payload["message_id"]',
+     '            pass  # payload["thinking_draft_id"]',
+     "test_scan.TestThinkingDraftId."
+     "test_typed_turn_carries_draft_id_without_placeholders"),
+    ("B2 layer (b): redeliveries strip the stamp at creation",
+     "poller/scan_inbox.py",
+     '        redelivered.pop("fast_lane", None)',
+     '        pass  # redelivered.pop("fast_lane", None)',
+     "test_scan.TestSettingsAndFastLane."
+     "test_no_fast_lane_on_redelivered_entry_in_multi_entry_wake"),
+    ("B2 layer (a): the stamp lands on a copy, never pending",
+     "poller/scan_inbox.py",
+     '            stamped = dict(entry)',
+     '            stamped = entry',
+     "test_scan.TestSettingsAndFastLane."
+     "test_fast_lane_never_written_to_pending"),
+    ("B1: a fallback placeholder bars the fast lane",
+     "poller/scan_inbox.py",
+     '                and "placeholder_message_id" not in entry \\',
+     '                and True \\',
+     "test_scan.TestSettingsAndFastLane."
+     "test_no_fast_lane_with_fallback_placeholder"),
+    ("B1: only private chats take the fast lane",
+     "poller/scan_inbox.py",
+     '                and entry.get("chat_type") == "private" \\',
+     '                and True \\',
+     "test_scan.TestSettingsAndFastLane."
+     "test_no_fast_lane_in_group_chat"),
+    ("BRIDGE_DIR pin: main forces the transport runtime",
+     "poller/poller.py",
+     '    os.environ["BRIDGE_DIR"] = runtime_dir',
+     '    pass  # os.environ["BRIDGE_DIR"] = runtime_dir',
+     "test_poller.TestBridgeDirPin."
+     "test_pin_overrides_a_conflicting_env"),
+    ("reply honesty: ok follows delivery, not the attempt",
+     "bin/telegram.py",
+     '            result = {"ok": bool(outcome.get("sent")\n'
+     '                                 or outcome.get("fallback")),\n'
+     '                      "result": outcome}',
+     '            result = {"ok": True,\n'
+     '                      "result": outcome}',
+     "test_telegram.TestFastLaneHelpers."
+     "test_reply_cli_not_ok_when_nothing_was_sent"),
+    ("reply fallback: a truncated fallback is marked",
+     "bin/telegram.py",
+     '                plain = plain[:1000] + "(…)"',
+     '                plain = plain[:1000]',
+     "test_telegram.TestFastLaneHelpers."
+     "test_reply_fallback_marks_truncation"),
+    ("reply: handled is marked even when the send fails",
+     "bin/telegram.py",
+     '    mark_handled(key)\n'
+     '    outcome["handled"] = True',
+     '    outcome["handled"] = True',
+     "test_telegram.TestFastLaneHelpers."
+     "test_reply_marks_handled_when_every_send_fails"),
 ]
 
 
