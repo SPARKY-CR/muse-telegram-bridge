@@ -39,6 +39,9 @@ ANCHORS = [
     # Edit-in-place is the placeholder path ONLY, never the
     # general default (round 2 wording fix).
     "applies only when the entry carries `placeholder_message_id`",
+    # A failed fast-lane reply is already handled: never retry
+    # it (release-pass addition, from the Claude review).
+    "do not retry; the failure is logged",
 ]
 
 

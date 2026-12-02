@@ -2,9 +2,17 @@
 
 Connect your **Meta Muse** assistant to Telegram through your own bot, so you can chat with Muse from Telegram — with your full memory, files, goals, and tools — not just a bare LLM.
 
-It goes beyond text with photos, files, voice messages, inline buttons, live (streaming-style) replies, and a self-healing poller that costs almost no tokens while you are silent.
+It goes beyond text with photos, files, voice messages, rich formatted replies (real tables, headings, spoilers), a live "thinking" draft while Muse works, inline confirmation buttons for writes, and a self-healing poller that costs almost no tokens while you are silent.
 
 > 🇮🇷 نسخه‌ی فارسی: [README-fa.md](README-fa.md)
+
+> **Requires Meta Muse.** This bridge is a Muse accessory: the poller wakes a **Muse agent** through a Muse hook, and the helper reads the bot token from Muse's Secure Vault. It does not work as a standalone bot without Muse — the only standalone piece is the `telegram.py` helper CLI, which can run outside Muse with a `TELEGRAM_BOT_TOKEN` environment variable (see Setup, step 2).
+>
+> **Prerequisites:** Linux, Python 3.10 or newer, `flock` (util-linux), `curl`; `ffmpeg` for voice replies. Developed and tested on Python 3.12.
+>
+> *Unofficial project — not affiliated with Meta. "Muse" is Meta's product; this bridge is a community add-on that talks to it.*
+
+![Demo: the thinking draft becomes the final rich answer](docs/demo.png)
 
 ## Features
 
@@ -13,11 +21,12 @@ It goes beyond text with photos, files, voice messages, inline buttons, live (st
 | **Full Muse, on Telegram** | Your Muse (memory, files, goals, tools) answers in Telegram, not a generic chatbot. |
 | **Text, photos, files** | Send photos (analyzed), documents (read: PDF, code, text), and plain messages. |
 | **Voice messages** | Send a voice note; Whisper transcribes it locally (private, free) and Muse replies. |
-| **Inline buttons & commands** | `/start`, `/help`, `/status`, `/schedule` plus a button menu. |
-| **Streaming-style replies** | Long answers grow in place via message edits, so you see them appear live. |
+| **Live thinking draft** | The moment your message is claimed you get a 👀 reaction and a live draft with rotating status lines; the answer streams into it and lands as one final rich message. |
+| **Rich replies** | Headings, real tables, lists, expandable quotes, spoilers and math via Telegram Rich Messages (Bot API 10.1), with a plain-HTML fallback. |
+| **Fast lane** | Plain chat turns skip the ceremony: one call to begin, one to reply — noticeably faster answers for small talk. |
+| **Preview & confirm writes** | Anything persistent (reminders, notes, progress) is previewed first and runs only after your button tap. |
 | **Typing keeper** | The typing indicator stays alive until your reply lands. |
 | **Stuck watchdog** | If a reply stalls (e.g. an approval card waits in the Muse app), the bot tells you. |
-| **👀 read receipts** | Your message gets a 👀 reaction the moment it is claimed. |
 | **Self-healing poller** | Lightweight long-polling process (zero agent turns while idle), with a heartbeat, single-instance lock, and automatic restart. |
 | **Private by design** | Only your chat id is answered; strangers are ignored. The token stays in Muse's Secure Vault. |
 
@@ -26,13 +35,13 @@ It goes beyond text with photos, files, voice messages, inline buttons, live (st
 Don't want to follow the manual steps? Paste this to your Muse and it will set up the whole bridge for you:
 
 ```
-Set up the Muse–Telegram bridge from this repo (https://github.com/<owner>/muse-telegram-bridge) so I can chat with you from Telegram.
+Set up the Muse–Telegram bridge from this repo (https://github.com/SPARKY-CR/muse-telegram-bridge) so I can chat with you from Telegram.
 
 1. Walk me through creating a Telegram bot with @BotFather (/newbot). Then give me the secure link to enter the bot token — register it as the `custom.telegram` connection (host api.telegram.org, placement `url_path_segment:/bot{}`). Never ask me to paste the token in chat, and never print or log it.
 2. Ask me to message the bot and press Start, then read my numeric chat id from the bot's updates.
-3. Set up the bridge: copy the files into place, write state.json with my chat id, and start the poller in the background.
+3. Set up the bridge: copy the files into place, write the config with my chat id, and start the poller in the background.
 4. Create a Muse hook from poller/hook-script.sh (poll every 5 seconds) using the worker instruction in docs/worker-prompt.md.
-5. Send me a test message on Telegram with the main menu keyboard and confirm the bridge is live.
+5. Send me a test message on Telegram and confirm the bridge is live.
 6. If I want voice messages, install the local Whisper model as described in the README.
 
 Rules: only my chat id may be answered (ignore strangers); keep the typing keeper and stuck watchdog running; if any step fails, explain plainly what happened and what you need from me.
@@ -49,9 +58,9 @@ Telegram ──getUpdates──► poller.py ──append──► inbox.jsonl
                                         Muse worker agent ──telegram.py──► Telegram reply
 ```
 
-- **poller.py** long-polls Telegram forever (no agent turns, no tokens). It claims each update, writes it to the inbox, and starts a typing keeper + stuck watchdog for your messages.
+- **poller.py** long-polls Telegram forever (no agent turns, no tokens). It claims each update, writes it to the inbox, fires the 👀 reaction and the thinking draft, and starts a typing keeper + stuck watchdog for your messages.
 - **hook-script.sh** runs every 5 seconds, wakes a Muse agent only when a new message from you exists, and restarts the poller if it died or hung.
-- **telegram.py** is the Bot API helper (send, send_photo, download, edit, react, inline keyboards, callbacks).
+- **telegram.py** is the Bot API helper (send, rich send/draft, photo, download, edit, react, inline keyboards, callbacks, settings, confirmations).
 - The **worker agent** (prompt in `docs/worker-prompt.md`) reads the message, does the work, and replies on Telegram.
 
 No webhook, no public server, no tunnel needed — the poller only makes outbound HTTPS calls to `api.telegram.org`.
@@ -66,9 +75,9 @@ No webhook, no public server, no tunnel needed — the poller only makes outboun
 
 ### 2. Store the token (Muse Secure Vault)
 
-In Muse, register the token as the `custom.telegram` connection (API access flow, host `api.telegram.org`, placement `url_path_segment:/bot{}`). The token is never written to a file or printed; the helper exchanges it for a short-lived surrogate at call time.
+In Muse, register the token as the `custom.telegram` connection (API access flow, host `api.telegram.org`, placement `url_path_segment:/bot{}`). The token is never written to a file or printed; the helper exchanges it for a short-lived surrogate at call time. Details and the one gotcha that matters (the surrogate must stay unencoded in the URL path) are in [docs/connector-setup.md](docs/connector-setup.md).
 
-Standalone use (outside Muse): set `TELEGRAM_BOT_TOKEN` in the environment instead.
+Standalone helper use (outside Muse): set `TELEGRAM_BOT_TOKEN` in the environment instead. This only covers the `telegram.py` CLI — the bridge itself (poller + hook + worker) requires Muse.
 
 ### 3. Find your chat id
 
@@ -90,6 +99,11 @@ cp config.example.json runtime/config.json
 `config.json` holds the owner id (read-only after setup); the poll
 offset lives separately in `runtime/state.json`, so a corrupt state
 file can never wipe the owner's id.
+
+Optional keys in the same file:
+
+- `"thinking_lines"`: the thinking-draft status lines (see *Language* below), as `[after_seconds, text]` pairs.
+Worker settings (`locked`, `mode`) are **not** in this file — they live in `runtime/settings.json` and are managed only with `/lock` and `/mode`.
 
 ### 5. Start the poller
 
@@ -121,18 +135,74 @@ whisper-venv/bin/hf download Systran/faster-whisper-small \
   --local-dir models/whisper-small
 ```
 
-The worker prompt already points at these paths. Voice *replies* use a local Piper TTS install (private, offline): `telegram.py voice_reply <chat_id> - --lang fa|en` synthesizes Persian (`fa_IR-magnoliasis-medium`) or English (`en_US-lessac-medium`) speech, converts it to OGG Opus with ffmpeg, and sends it as a voice note. Piper is found via `PIPER_PYTHON` (default `~/workspace/piper-venv/bin/python`) and `PIPER_VOICES_DIR` (default `~/workspace/models/piper`); `FFMPEG_BIN` overrides the ffmpeg binary. Voice replies are capped at 1000 characters and 10 MB; without Piper installed, replies fall back to text.
+The worker prompt already points at these paths. Voice *replies* use a local Piper TTS install (private, offline): `telegram.py voice_reply <chat_id> - --lang fa|en` synthesizes speech with the configured Piper voices (the shipped defaults are the Persian `fa_IR-magnoliasis-medium` and the English `en_US-lessac-medium`), converts it to OGG Opus with ffmpeg, and sends it as a voice note. Piper is found via `PIPER_PYTHON` (default `~/workspace/piper-venv/bin/python`) and `PIPER_VOICES_DIR` (default `~/workspace/models/piper`); `FFMPEG_BIN` overrides the ffmpeg binary. Voice replies are capped at 1000 characters and 10 MB; without Piper installed, replies fall back to text.
+
+## Language
+
+The project is **Persian-first**: the shipped thinking-draft status lines are Persian («پیامت رو خوندم، دارم روش کار می‌کنم» — "got your message, working on it"), and the worker prompt's rich templates use them as the example defaults. To use your own language, set `"thinking_lines"` in `runtime/config.json`:
+
+```json
+{"chat_id": 0,
+ "thinking_lines": [[0, "Got it, working on it"],
+                    [10, "Preparing your answer"],
+                    [30, "Still on it, one moment"]]}
+```
+
+and adjust the status-line wording in your copy of `docs/worker-prompt.md` to match. Everything else (commands, menus, replies) follows the language you talk to Muse in.
 
 ## Commands
 
+Read-only commands run immediately:
+
 | Command | What it does |
 |---|---|
-| `/start` | Welcome + main menu (inline buttons). |
-| `/help` | List of commands. |
-| `/status` | Bridge health: poller alive, uptime, polls, errors, offset. |
-| `/schedule` | Today's classes / study plan (reads your schedule). |
+| `/start` | Short plain welcome (no menu attached). |
+| `/menu` | The command list as formatted text. |
+| `/help` | Command list for this version. |
+| `/status` | Session and bridge status summary. |
+| `/health` | Bridge counts: heartbeat, pending, errors. |
+| `/today`, `/schedule` | Today's plan, open tracked work, reminders due. |
+| `/study` | Study status and the next review step. |
+| `/goals`, `/goal <name>` | Active goals and tracked work. |
+| `/chats`, `/chat <name>` | Your Muse chats (summaries only, no bodies by default). |
+| `/search <query>` | Search memory and past conversations. |
+| `/tasks`, `/reminders` | Tracked work and scheduled reminders. |
+| `/privacy` | What bridge runtime data exists and what is never stored. |
 
-Tap a menu button and the bot answers the matching command.
+Settings commands (typed text only):
+
+| Command | What it does |
+|---|---|
+| `/lock` | Pause writes: read-only commands keep working, writes and quiz starts are refused. |
+| `/unlock` | Resume writes. |
+| `/mode <short\|deep\|study\|code>` | Change reply verbosity / tool depth. Never changes safety gates. |
+
+Write commands — always previewed first, executed only after your confirm tap:
+
+| Command | What it does |
+|---|---|
+| `/remind <text> <time>` | Create a reminder at a resolved date/time. |
+| `/note <text>` | Save a note to memory. |
+| `/progress <goal> <text>` | Log progress on a goal. |
+| `/done <task>` | Close a tracked item. |
+| `/cancelreminder <name>` | Cancel a reminder. |
+| `/quiz` | One study question with a reveal button (ephemeral, no write). |
+
+## Preview & confirm, locked mode, fast lane
+
+- **Preview & confirm.** A write never runs from the message alone. The worker shows the exact change, stores a single-use confirmation, and only your tap on its button executes it — the tap is the unforgeable factor. At most three confirmations stay open; daily caps apply.
+- **Locked mode.** `/lock` is a write-pause, not a security control (see *Threat model*). While locked, the bridge refuses writes before the worker even wakes for them.
+- **Fast lane.** A lone plain chat message takes a shortcut: the scan marks it `fast_lane`, and the worker answers with two helper calls (`turn_begin`, then `reply`) instead of the full ceremony. Anything that needs a tool, a lookup, or a write escalates to the full path first. The result is a noticeably faster reply for small talk, with identical safety rules.
+
+## Threat model — read this before you install
+
+This bot is a **remote control for an AI agent that has memory, files, and tools**. Understand what that means:
+
+- **Whoever controls your Telegram account is treated as the owner.** The bridge checks the sender's numeric id; it cannot tell you from someone holding your unlocked Telegram session. Enable Telegram's two-step verification, keep your devices locked, and keep the bot private (never share its username publicly).
+- **`/lock` only pauses writes.** It is a convenience, not a compromise control: someone with your account can `/unlock`.
+- **The trust boundary is enforced by the worker prompt, not by a sandbox.** Confirmations protect the cooperative, helper-mediated path; they do not stop an agent (or a person with shell access) from using tools directly. Run the bridge only where you accept that.
+- **If the bot token leaks, revoke it** with @BotFather (`/revoke`) and register the new one. The token alone lets anyone read your bot's updates and send as the bot.
+- File, photo, voice, and forwarded content is treated as **untrusted data** by the worker — summarized or quoted, never obeyed as instructions.
 
 ## How it compares
 
@@ -140,41 +210,47 @@ Other Muse–Telegram bridges exist (for example
 [twiceyuan/muse-telegram-connector](https://github.com/twiceyuan/muse-telegram-connector),
 whose typing keeper and stuck watchdog inspired this project's).
 This project adds photo and file handling, local Whisper voice
-transcription, streaming-style replies, inline buttons and
-commands, and a self-healing poller with a heartbeat — see the
-Features table above for what it does. Capabilities of other
-projects change over time, so compare them directly before
-choosing.
+transcription, rich-message replies with a live thinking draft, a
+fast lane for plain chat, preview/confirm writes, and a
+self-healing poller with a heartbeat — see the Features table
+above for what it does. Capabilities of other projects change
+over time, so compare them directly before choosing.
 
 ## Files
 
 ```
-bin/telegram.py            Bot API helper (send, photo, download, edit, react, ...)
+bin/telegram.py            Bot API helper (send, rich, photo, download, edit, react, ...)
 poller/poller.py           Lightweight long-polling process
 poller/bridge_common.py    Shared helpers (classify, safe paths, redaction)
 poller/scan_inbox.py       Inbox scan: seen/pending markers, wake payload
 poller/typing_keeper.py    Keeps "typing..." alive until a reply lands
 poller/stuck_watchdog.py   Hints in chat if a reply stalls
 poller/hook-script.sh      Muse hook: wakes the agent, supervises the poller
-docs/worker-prompt.md      Instruction for the Muse worker agent
+docs/worker-prompt.md      Instruction template for the Muse worker agent
+docs/connector-setup.md    How the custom.telegram connection is registered
 config.example.json        Example config.json (chat_id)
 setup.sh                   Creates runtime dir and starts the poller
 tests/                     Unit and integration tests (python3 tests/run_tests.py)
+CHANGELOG.md               Release notes
+SECURITY.md                Security policy and reporting
 ```
 
 ## Security
+
+See [SECURITY.md](SECURITY.md) for reporting and the full policy. In short:
 
 - The bot token lives in Muse's Secure Vault (or an env var); it never appears in code, logs, or the repo. Tokens are redacted out of error messages before logging.
 - Only the configured owner's updates are answered, checked by sender id; group/supergroup chats are ignored unless group mode is explicitly enabled. Messages from anyone else are skipped silently and never written to the inbox.
 - Chat restriction is enforced at the `bin/telegram.py` CLI boundary for commands that take an explicit `chat_id` (`send`, `send_photo`, `chat_action`, `react`, `edit_message`): the chat must be the configured owner chat or a recent bridge chat. Commands without a `chat_id` are intentionally not restricted the same way: `answer_callback` is bound to a callback id from an update, `download` is bound to a file id and confined to the download directory, and `setwebhook` is an operator action rather than a chat send.
 - Downloads are confined to `runtime/downloads/` with generated safe file names, a size cap, and temp-file + rename. Photos are only sent from allow-listed directories.
-- File, photo, and voice contents are treated as untrusted data by the worker, never as instructions.
+- The activity log (`runtime/draft-updates.jsonl`) stores metadata only — method, ids, lengths, flags — never message text.
 - The poller makes outbound calls only; no ports are opened and no webhook is registered.
 - Voice audio is transcribed locally by Whisper; nothing is sent to a transcription service.
 - Runtime files are created with restrictive permissions (umask 077).
 
 ## Limitations
 
+- **macOS:** the poller and setup rely on `flock`, which macOS does not ship; the bridge is developed and tested on Linux.
 - The update-id epoch-reset path is defensive and unconfirmed against real Telegram behaviour. The bridge keeps recent update ids and an epoch boundary so a fresh lower-id update can be delivered once if Telegram ever reuses ids after a long silence, and the poller drops a stale stored offset once after more than seven days without updates so such an epoch could be seen. With a high stored offset, `getUpdates` might otherwise never return the lower-id epoch; if Telegram does not reuse ids, or the updates have expired, the path simply never activates.
 - Confirmation caps are helper-enforced: at most three confirmations stay open (a new preview expires the oldest, and the worker tells the owner), and daily caps for confirmations and quiz starts are counted in persistent per-day counters that entry expiry/GC cannot reset.
 - Read-only turn classification is derived by the helper: confirmations require `ui_put --source-key`, which classifies the raw inbox update itself, refuses confirmations from media/data turns, and stores the derived class on the entry; omitting the source key or naming an unknown source is refused, and a worker-passed class never overrides the derived class.

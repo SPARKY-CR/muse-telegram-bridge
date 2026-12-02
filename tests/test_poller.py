@@ -835,5 +835,40 @@ class TestBridgeDirPin(unittest.TestCase):
         self.assertIn("_pin_bridge_dir(runtime_dir)", src)
 
 
+class TestThinkingLinesConfig(unittest.TestCase):
+    """The thinking status lines ship as Persian defaults and
+    can be overridden with the config's "thinking_lines" key."""
+
+    def setUp(self):
+        self._saved = poller.THINKING_LINES
+
+    def tearDown(self):
+        poller.THINKING_LINES = self._saved
+
+    def test_no_key_keeps_the_defaults(self):
+        self.assertFalse(poller._apply_thinking_lines({}))
+        self.assertFalse(poller._apply_thinking_lines(None))
+        self.assertEqual(poller.THINKING_LINES, self._saved)
+        self.assertIn("پیامت رو خوندم", poller._thinking_html("..."))
+
+    def test_override_replaces_and_sorts_the_lines(self):
+        cfg = {"thinking_lines": [[20, "Still working"],
+                                  [0, "Got it, working on it"]]}
+        self.assertTrue(poller._apply_thinking_lines(cfg))
+        self.assertEqual(poller._thinking_html("..."),
+                         "<p>Got it, working on it...</p>")
+        self.assertEqual(poller._thinking_html("...", elapsed=25),
+                         "<p>Still working...</p>")
+
+    def test_malformed_override_is_ignored(self):
+        for bad in ({"thinking_lines": "nope"},
+                    {"thinking_lines": [[0]]},
+                    {"thinking_lines": [["x", "text"]]},
+                    {"thinking_lines": [[0, ""]]},
+                    {"thinking_lines": []}):
+            self.assertFalse(poller._apply_thinking_lines(bad))
+            self.assertEqual(poller.THINKING_LINES, self._saved)
+
+
 if __name__ == "__main__":
     unittest.main()

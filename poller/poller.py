@@ -446,24 +446,49 @@ def start_detached(script, chat_id, key, runtime_dir, log_path):
         return None
 
 
-PLACEHOLDER_TEXT = "در حال تفکر..."
 # NOTE: Telegram's AI Actions custom emoji were tried in the
-# thinking draft on 2026-12-02 and removed the same night: in
-# the owner's client the <tg-emoji> renders as a broken empty
-# outline in draft previews, which looks worse than clean
-# text. Keep the thinking draft plain text.
+# thinking draft and removed the same day: in some clients the
+# <tg-emoji> renders as a broken empty outline in draft
+# previews, which looks worse than clean text. Keep the
+# thinking draft plain text.
 
 # The thinking draft IS these status lines, cycled by elapsed
-# time — the owner asked for them INSTEAD of a generic
-# «در حال تفکر» line (2026-12-02). Plain paragraph on purpose:
-# the <tg-thinking> block renders as a broken empty cloud
-# outline in his client. The worker replaces the line with
-# real progress/answer text once it takes over.
+# time, instead of a generic "thinking" line. Plain paragraph
+# on purpose: the <tg-thinking> block renders as a broken
+# empty cloud outline in some clients. The worker replaces
+# the line with real progress/answer text once it takes over.
+# The shipped defaults are Persian (the project is
+# Persian-first); override them with the "thinking_lines"
+# key in config.json — a list of [after_seconds, text] pairs.
 THINKING_LINES = (
     (0, "پیامت رو خوندم، دارم روش کار می‌کنم"),
     (10, "دارم جواب رو آماده می‌کنم"),
     (30, "یکم طول کشید، هنوز دارم روش کار می‌کنم"),
 )
+
+
+def _apply_thinking_lines(config):
+    """Apply the optional config.json "thinking_lines" override.
+
+    Expected shape: [[after_seconds, "text"], ...]. Returns True
+    when a valid override replaced THINKING_LINES; any malformed
+    value is ignored (returns False) so a config typo can never
+    break the thinking draft."""
+    global THINKING_LINES
+    raw = (config or {}).get("thinking_lines")
+    if not raw:
+        return False
+    lines = []
+    try:
+        for after, text in raw:
+            lines.append((float(after), str(text)))
+    except (TypeError, ValueError):
+        return False
+    if not lines or any(not text for _, text in lines):
+        return False
+    lines.sort(key=lambda pair: pair[0])
+    THINKING_LINES = tuple(lines)
+    return True
 
 
 def _thinking_html(dots, elapsed=0):
@@ -1124,6 +1149,14 @@ def main():
                  "refusing to start")
         print(f"no valid chat_id in {config_path}", file=sys.stderr)
         return 1
+    try:
+        _config = bridge_common.load_json_file(config_path)
+    except Exception:  # noqa: BLE001 - config was already validated
+        _config = {}
+    if _apply_thinking_lines(_config if isinstance(_config, dict)
+                              else {}):
+        log_line(log_path,
+                 "thinking_lines override applied from config")
     offset = load_offset(state_path)
     if offset is None:
         # A missing state file is fine on first run (start at 0 and
