@@ -298,6 +298,21 @@ def load_handled(handled_path):
         return set()
 
 
+def _load_placeholders(inbox_path):
+    """Placeholder message ids recorded by the poller (the
+    placeholders.json next to the inbox): {handled_key: bot
+    message_id}. A missing or corrupt file means no
+    placeholders."""
+    path = os.path.join(os.path.dirname(os.path.abspath(inbox_path)),
+                        "placeholders.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:  # noqa: BLE001 - absent is normal
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _payload_chat_id(chat_id, payload):
     """The chat a payload belongs to: its own chat_id when it
     carries one (group mode), else the owner's chat (private
@@ -497,6 +512,7 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
     # is what stops the next scan from delivering it again.
     recent_list = list(recent_ids)
     recent_set = set(recent_list)
+    placeholders = _load_placeholders(inbox_path)
 
     def remember(uid):
         if uid not in recent_set:
@@ -531,6 +547,15 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         received = bridge_common.parse_timestamp(upd.get("received_at"))
         if received is not None:
             payload["received_at"] = received
+        ph = placeholders.get(handled_key(chat_id, payload))
+        if isinstance(ph, dict):
+            if ph.get("draft_id"):
+                payload["thinking_draft_id"] = ph["draft_id"]
+            if ph.get("placeholder_message_id"):
+                payload["placeholder_message_id"] = \
+                    ph["placeholder_message_id"]
+        elif ph:
+            payload["placeholder_message_id"] = ph
         # Deterministic pre-router: typed slash commands are
         # parsed against the gate table and live settings, so
         # unknown/locked-blocked commands carry a fixed-reply

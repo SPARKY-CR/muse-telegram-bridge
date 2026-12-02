@@ -57,6 +57,7 @@ Usage:
 """
 
 import argparse
+import datetime
 import fcntl
 import json
 import os
@@ -444,11 +445,215 @@ def start_detached(script, chat_id, key, runtime_dir, log_path):
         return None
 
 
-def signal_message(chat_id, message_id, runtime_dir, log_path):
+PLACEHOLDER_TEXT = "در حال تفکر..."
+# NOTE: Telegram's AI Actions custom emoji were tried in the
+# thinking draft on 2026-12-02 and removed the same night: in
+# the owner's client the <tg-emoji> renders as a broken empty
+# outline in draft previews, which looks worse than clean
+# text. Keep the thinking draft plain text.
+
+# The thinking draft IS these status lines, cycled by elapsed
+# time — the owner asked for them INSTEAD of a generic
+# «در حال تفکر» line (2026-12-02). Plain paragraph on purpose:
+# the <tg-thinking> block renders as a broken empty cloud
+# outline in his client. The worker replaces the line with
+# real progress/answer text once it takes over.
+THINKING_LINES = (
+    (0, "پیامت رو خوندم، دارم روش کار می‌کنم"),
+    (10, "دارم جواب رو آماده می‌کنم"),
+    (30, "یکم طول کشید، هنوز دارم روش کار می‌کنم"),
+)
+
+
+def _thinking_html(dots, elapsed=0):
+    line = THINKING_LINES[0][1]
+    for limit, text in THINKING_LINES:
+        if elapsed >= limit:
+            line = text
+    return f"<p>{line}{dots}</p>"
+_placeholders_lock = threading.Lock()
+
+
+def _record_placeholder(runtime_dir, key, placeholder_id, log_path):
+    """Remember which bot message is the thinking placeholder
+    for an owner message, so the scan can hand its id to the
+    worker, which edits it into the final answer. Best-effort:
+    a lost record only means the worker sends its own
+    placeholder."""
+    path = os.path.join(runtime_dir, "placeholders.json")
+    with _placeholders_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:  # noqa: BLE001 - missing/corrupt = empty
+            data = {}
+        data[key] = placeholder_id
+        while len(data) > 200:
+            data.pop(next(iter(data)))
+        try:
+            tmp = path + ".tmp.%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001 - best-effort record
+            log_line(log_path,
+                     f"placeholder record failed for {key}: {exc}")
+
+
+_THINKING_FRAMES = (".", "..", "...")
+
+
+def _ack_or_handled(runtime_dir, key):
+    """True once the worker acked or handled this message: it
+    owns the draft from then on, so the animator must stop."""
+    for name in ("handled.txt.ack", "handled.txt"):
+        try:
+            with open(os.path.join(runtime_dir, name),
+                      encoding="utf-8") as f:
+                for line in f:
+                    if line.split(" ", 1)[0].strip() == key:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _handled_only(runtime_dir, key):
+    """True once the worker marked this message handled (its
+    final answer is already sent)."""
+    try:
+        with open(os.path.join(runtime_dir, "handled.txt"),
+                  encoding="utf-8") as f:
+            for line in f:
+                if line.split(" ", 1)[0].strip() == key:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _draft_log_state(runtime_dir, chat_id, draft_id, started):
+    """Read the activity log (runtime/draft-updates.jsonl) and
+    report this draft's coordination state:
+      ("foreign", ts)   — the worker wrote its own content into
+                          the draft; it owns the draft now.
+      ("finalized", ts) — a sendRichMessage landed in this chat
+                          after the animator started: the turn's
+                          answer is out.
+      ("own", ts)       — only animator status frames so far;
+                          ts is the newest write to the draft.
+      ("none", None)    — no entries yet.
+    """
+    path = os.path.join(runtime_dir, "draft-updates.jsonl")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()[-300:]
+    except OSError:
+        return ("none", None)
+    own_ts = None
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if str(entry.get("chat_id")) != str(chat_id):
+            continue
+        try:
+            ts = datetime.datetime.strptime(
+                entry.get("ts", ""),
+                "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except ValueError:
+            continue
+        method = entry.get("method")
+        if method == "sendRichMessage" and ts >= started:
+            return ("finalized", ts)
+        if method == "sendRichMessageDraft" \
+                and entry.get("draft_id") == draft_id:
+            text = (entry.get("text") or "").rstrip(".")
+            if any(text.startswith(t) for _, t in THINKING_LINES):
+                own_ts = ts if own_ts is None else max(own_ts, ts)
+            else:
+                return ("foreign", ts)
+    return ("own", own_ts) if own_ts is not None else ("none", None)
+
+
+def _animate_thinking(chat_id, draft_id, runtime_dir, log_path):
+    """Phase A: cycle the dots of the thinking draft (., ..,
+    ...) every ~1.5s until the worker acks, so the bubble
+    visibly breathes while the worker wakes. Phase B
+    (keepalive, after the ack): the worker owns the draft, but
+    one long silent stretch (a big tool call) can outlive the
+    draft's 30-second preview life and the bubble would vanish
+    mid-work — so whenever the activity log shows no write to
+    this draft for 25 seconds, send one status frame to keep
+    the preview alive. Phase B stops the moment the worker
+    writes its own content into the draft, the final answer
+    lands, the message is handled, or a 600-second cap is hit
+    (the typing keeper's budget). Best-effort throughout: two
+    failed updates in a row stop it."""
+    key = f"{chat_id}:{draft_id}"
+    started = time.time()
+    frame = 0
+    failures = 0
+    acked = False
+    while True:
+        now = time.time()
+        if _handled_only(runtime_dir, key):
+            return
+        if not acked:
+            if now > started + 90:
+                return
+            if _ack_or_handled(runtime_dir, key):
+                acked = True
+                continue
+            time.sleep(1.5)
+        else:
+            if now > started + 600:
+                return
+            time.sleep(5)
+            if _handled_only(runtime_dir, key):
+                return
+            state, last_ts = _draft_log_state(
+                runtime_dir, chat_id, draft_id, started)
+            if state in ("foreign", "finalized"):
+                return
+            if last_ts is not None \
+                    and time.time() - last_ts < 25:
+                continue
+        dots = _THINKING_FRAMES[frame % len(_THINKING_FRAMES)]
+        frame += 1
+        elapsed = time.time() - started
+        try:
+            telegram.call("sendRichMessageDraft", {
+                "chat_id": chat_id,
+                "draft_id": draft_id,
+                "rich_message": {
+                    "html": _thinking_html(dots, elapsed),
+                    "is_rtl": True,
+                },
+            }, timeout=10)
+            failures = 0
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            failures += 1
+            if failures >= 2:
+                log_line(log_path,
+                         f"thinking animation stopped for {key}: "
+                         f"{exc}")
+                return
+
+
+def signal_message(chat_id, message_id, runtime_dir, log_path,
+                   with_placeholder=False):
     """Read receipt plus typing keeper plus stuck watchdog, all
     best-effort. A failure here must never block the message flow.
     Runs in a daemon thread so a slow reaction cannot stall the
-    poll loop."""
+    poll loop. For typed owner messages (with_placeholder), the
+    thinking placeholder is sent in this same thread, right
+    after the reaction and before the typing keeper starts, so
+    the reaction, the placeholder and the typing indicator all
+    land at claim time instead of waiting for the worker."""
     key = f"{chat_id}:{message_id}"
     try:
         telegram.call("setMessageReaction", {
@@ -458,14 +663,63 @@ def signal_message(chat_id, message_id, runtime_dir, log_path):
         }, timeout=10)
     except Exception as exc:  # noqa: BLE001 - best-effort signal
         log_line(log_path, f"read receipt failed for {key}: {exc}")
+    if with_placeholder:
+        # First choice: a rich draft carrying the draft-only
+        # <tg-thinking> block — the animated thinking effect AI
+        # bots use. The worker streams into this same draft_id
+        # and finalizes with sendRichMessage. Drafts are 30s
+        # previews, so if the draft call fails we fall back to a
+        # real placeholder message the worker edits in place.
+        drafted = False
+        try:
+            telegram.call("sendRichMessageDraft", {
+                "chat_id": chat_id,
+                "draft_id": message_id,
+                "rich_message": {
+                    "html": _thinking_html("..."),
+                    "is_rtl": True,
+                },
+            }, timeout=10)
+            drafted = True
+            _record_placeholder(runtime_dir, key,
+                                {"draft_id": message_id}, log_path)
+            threading.Thread(
+                target=_animate_thinking,
+                args=(chat_id, message_id, runtime_dir, log_path),
+                daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - best-effort signal
+            log_line(log_path,
+                     f"thinking draft failed for {key}: {exc}")
+        if not drafted:
+            try:
+                result = telegram.call("sendRichMessage", {
+                    "chat_id": chat_id,
+                    "rich_message": {
+                        "html": f"<p>{THINKING_LINES[0][1]}...</p>",
+                        "is_rtl": True,
+                    },
+                    "reply_to_message_id": message_id,
+                    "allow_sending_without_reply": True,
+                }, timeout=10)
+                ph_id = (result.get("result") or {}).get("message_id")
+                if ph_id:
+                    _record_placeholder(
+                        runtime_dir, key,
+                        {"placeholder_message_id": ph_id}, log_path)
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                log_line(log_path,
+                         f"thinking placeholder failed for {key}: "
+                         f"{exc}")
     start_detached("typing_keeper.py", chat_id, key, runtime_dir, log_path)
     start_detached("stuck_watchdog.py", chat_id, key, runtime_dir, log_path)
 
 
-def signal_async(chat_id, message_id, runtime_dir, log_path):
+def signal_async(chat_id, message_id, runtime_dir, log_path,
+                 with_placeholder=False):
     thread = threading.Thread(
         target=signal_message,
         args=(chat_id, message_id, runtime_dir, log_path),
+        kwargs={"with_placeholder": with_placeholder},
         daemon=True)
     thread.start()
 
@@ -704,7 +958,7 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                 try:
                     result = telegram.call(
                         "getUpdates",
-                        {"offset": offset, "timeout": 50,
+                        {"offset": offset, "timeout": 10,
                          "allowed_updates": ["message", "callback_query"]},
                         timeout=args.poll_timeout)
                 finally:
@@ -821,8 +1075,10 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                     continue
                 target = signal_target(payload, chat_id)
                 if target is not None:
+                    with_ph = (payload.get("kind") == "message"
+                               and payload.get("turn_class") == "typed")
                     signal_async(target[0], target[1], runtime_dir,
-                                 log_path)
+                                 log_path, with_placeholder=with_ph)
             cycles_since_maintenance += 1
             # Maintenance runs after 20 non-empty cycles OR every
             # 10 minutes, whichever comes first.

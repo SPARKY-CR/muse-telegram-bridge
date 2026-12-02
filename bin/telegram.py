@@ -51,6 +51,13 @@ Usage:
   telegram.py getupdates [--offset N] [--timeout SECONDS] [--force]
   telegram.py send <chat_id> <text|-> [--reply-to ID] [--markup JSON]
                                       [--menu NAME] [--parse-mode HTML]
+  telegram.py send_rich <chat_id> <html|-> [--reply-to ID] [--rtl]
+                                      [--protect-content] [--strip-urls]
+                                      [--markdown]
+  telegram.py send_rich_draft <chat_id> <draft_id> <html|->
+                                      [--rtl] [--markdown]
+  telegram.py edit_rich <chat_id> <message_id> <html|->
+                                      [--rtl] [--markdown]
   telegram.py send_photo <chat_id> <photo_path> [caption]
                                       [--parse-mode HTML]
   telegram.py send_document <chat_id> <document_path> [caption]
@@ -271,9 +278,48 @@ def call(method, params=None, timeout=30):
         with urllib.request.build_opener(NoRedirect()).open(
             request, timeout=timeout
         ) as response:
-            return read_json_response(response)
+            result = read_json_response(response)
+            _log_api_call(method, params, result)
+            return result
     except Exception as exc:  # noqa: BLE001 - redacted re-raise
         _redacted_error(exc, token)
+
+
+# Message-affecting methods recorded in the activity log.
+# Read/noise methods (getUpdates, getMe, sendChatAction, ...)
+# are deliberately skipped.
+_LOG_METHODS = frozenset({
+    "sendMessage", "sendRichMessage", "sendRichMessageDraft",
+    "editMessageText", "setMessageReaction", "sendPhoto",
+    "sendDocument", "sendVoice", "sendAudio", "sendVideo",
+    "sendAnimation", "sendSticker",
+})
+
+
+def _log_api_call(method, params, result):
+    """Transport-level activity-log entry: EVERY call to a
+    message-affecting method through this module is recorded,
+    whoever the caller is (poller, helper CLI, worker, any
+    bridge script), so no send can bypass the log by skipping
+    the CLI layer. Best-effort via _log_draft_update."""
+    if method not in _LOG_METHODS or not isinstance(params, dict):
+        return
+    fields = {"method": method, "chat_id": params.get("chat_id")}
+    if params.get("draft_id") is not None:
+        fields["draft_id"] = params.get("draft_id")
+    if params.get("message_id") is not None:
+        fields["message_id"] = params.get("message_id")
+    if isinstance(result, dict):
+        res = result.get("result")
+        if isinstance(res, dict) and res.get("message_id"):
+            fields["sent_message_id"] = res["message_id"]
+    text = params.get("text") or params.get("caption")
+    rich = params.get("rich_message")
+    if text is None and isinstance(rich, dict):
+        text = rich.get("html") or rich.get("markdown")
+    if text:
+        fields["text"] = _plain_preview(str(text))
+    _log_draft_update("api", **fields)
 
 
 def http_retry_after(exc):
@@ -630,7 +676,9 @@ def call_multipart(method, fields, file_field, file_path, timeout=120,
         with urllib.request.build_opener(NoRedirect()).open(
             request, timeout=timeout
         ) as response:
-            return read_json_response(response)
+            result = read_json_response(response)
+            _log_api_call(method, fields, result)
+            return result
     except Exception as exc:  # noqa: BLE001 - redacted re-raise
         _redacted_error(exc, token)
 
@@ -818,6 +866,94 @@ def send_text(chat_id, text, reply_to=None, markup=None,
     return _send_chunks(chat_id, bridge_common.split_text(text),
                         reply_to=reply_to, markup=markup,
                         protect_content=protect_content)
+
+
+RICH_MAX_CHARS = 32768  # Telegram Rich Message content limit
+
+
+def _rich_message(text, rtl=False, markdown=False):
+    """Build and validate an InputRichMessage (html or markdown)."""
+    if not text.strip():
+        raise ValueError("rich message refused: empty content")
+    if len(text) > RICH_MAX_CHARS:
+        raise ValueError(
+            f"rich message refused: content is {len(text)} chars, "
+            f"over the {RICH_MAX_CHARS} limit")
+    rich = {"markdown" if markdown else "html": text}
+    if rtl:
+        rich["is_rtl"] = True
+    return rich
+
+
+def _log_draft_update(source, **fields):
+    """Append one JSON line to runtime/draft-updates.jsonl.
+
+    The thinking draft has two writers (the poller's animator
+    and the worker through this helper); this log is how an
+    overwrite fight between them gets diagnosed. Best-effort:
+    logging must never break a send."""
+    try:
+        runtime = _bridge_runtime_dir()
+        os.makedirs(runtime, exist_ok=True)
+        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                 "src": source}
+        entry.update(fields)
+        with open(os.path.join(runtime, "draft-updates.jsonl"),
+                  "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _plain_preview(text, limit=80):
+    plain = re.sub(r"<[^>]+>", " ", text or "")
+    return " ".join(plain.split())[:limit]
+
+
+def send_rich(chat_id, html_text, reply_to=None, rtl=False,
+              protect_content=False, strip_urls_flag=False,
+              markdown=False):
+    """Send a Telegram Rich Message (Bot API 10.1 sendRichMessage).
+
+    Rich HTML goes beyond the sendMessage allow-list: headings,
+    lists, real tables, details and media blocks are all allowed,
+    so the text is NOT run through sanitize_html; the caller is
+    responsible for escaping untrusted text it embeds. With
+    strip_urls_flag, bare URLs are removed first, matching the
+    data/media-turn rule. rtl sets InputRichMessage.is_rtl so
+    Persian renders right-to-left. Raises on API error so the
+    caller can fall back to send_text."""
+    if strip_urls_flag:
+        html_text = strip_urls(html_text)
+    params = {"chat_id": chat_id,
+              "rich_message": _rich_message(html_text, rtl, markdown)}
+    if reply_to:
+        params["reply_to_message_id"] = reply_to
+        params["allow_sending_without_reply"] = True
+    if protect_content:
+        params["protect_content"] = True
+    return call("sendRichMessage", params, timeout=60)
+
+
+def send_rich_draft(chat_id, draft_id, text, rtl=False,
+                    markdown=False):
+    """Stream a partial Rich Message (sendRichMessageDraft).
+
+    Private chats only. The draft is an ephemeral 30-second
+    preview; updates with the same non-zero draft_id animate.
+    The caller MUST finalize with send_rich, or the draft simply
+    disappears. Drafts may use the draft-only <tg-thinking> block."""
+    params = {"chat_id": int(chat_id), "draft_id": int(draft_id),
+              "rich_message": _rich_message(text, rtl, markdown)}
+    return call("sendRichMessageDraft", params, timeout=30)
+
+
+def edit_rich(chat_id, message_id, text, rtl=False, markdown=False):
+    """Replace a message with Rich Message content, via the
+    rich_message parameter of editMessageText (Bot API 10.1)."""
+    params = {"chat_id": chat_id, "message_id": int(message_id),
+              "rich_message": _rich_message(text, rtl, markdown)}
+    return call("editMessageText", params, timeout=60)
 
 
 def _caption_fields(chat_id, caption=None, parse_mode=None):
@@ -1968,6 +2104,49 @@ def main(argv=None):
     p_send.add_argument("--strip-urls", action="store_true",
                         help="Remove bare URLs from the text")
 
+    p_rich = sub.add_parser(
+        "send_rich",
+        help="Send a Rich Message (Bot API 10.1): headings, lists, "
+             "real tables, up to 32768 chars")
+    p_rich.add_argument("chat_id")
+    p_rich.add_argument("text", help="Rich HTML, or - to read stdin")
+    p_rich.add_argument("--reply-to", type=int, default=None,
+                        help="Reply to this message id")
+    p_rich.add_argument("--rtl", action="store_true",
+                        help="Set is_rtl (use for Persian/Arabic)")
+    p_rich.add_argument("--protect-content", action="store_true",
+                        help="Prevent forwarding/saving the message")
+    p_rich.add_argument("--strip-urls", action="store_true",
+                        help="Remove bare URLs from the html")
+    p_rich.add_argument("--markdown", action="store_true",
+                        help="Content is rich markdown, not rich HTML")
+
+    p_richdraft = sub.add_parser(
+        "send_rich_draft",
+        help="Stream a partial Rich Message draft (30s preview, "
+             "private chats only; finalize with send_rich)")
+    p_richdraft.add_argument("chat_id")
+    p_richdraft.add_argument("draft_id", type=int,
+                             help="Non-zero draft identifier")
+    p_richdraft.add_argument("text",
+                             help="Partial rich content, or - for stdin")
+    p_richdraft.add_argument("--rtl", action="store_true",
+                             help="Set is_rtl (use for Persian/Arabic)")
+    p_richdraft.add_argument("--markdown", action="store_true",
+                             help="Content is rich markdown, not rich HTML")
+
+    p_editrich = sub.add_parser(
+        "edit_rich",
+        help="Edit a message into Rich Message content")
+    p_editrich.add_argument("chat_id")
+    p_editrich.add_argument("message_id", type=int)
+    p_editrich.add_argument("text",
+                            help="Rich content, or - to read stdin")
+    p_editrich.add_argument("--rtl", action="store_true",
+                            help="Set is_rtl (use for Persian/Arabic)")
+    p_editrich.add_argument("--markdown", action="store_true",
+                            help="Content is rich markdown, not rich HTML")
+
     p_photo = sub.add_parser("send_photo", help="Send a photo from a file")
     p_photo.add_argument("chat_id")
     p_photo.add_argument("photo_path")
@@ -2205,6 +2384,31 @@ def main(argv=None):
                 "parts": len(results),
                 "parts_sent": len(results),
             }
+        elif args.command == "send_rich":
+            require_allowed_chat(args.chat_id, "send_rich")
+            text = args.text
+            if text == "-":
+                text = sys.stdin.read()
+            result = send_rich(args.chat_id, text,
+                               reply_to=args.reply_to, rtl=args.rtl,
+                               protect_content=args.protect_content,
+                               strip_urls_flag=args.strip_urls,
+                               markdown=args.markdown)
+        elif args.command == "send_rich_draft":
+            require_allowed_chat(args.chat_id, "send_rich_draft")
+            text = args.text
+            if text == "-":
+                text = sys.stdin.read()
+            result = send_rich_draft(args.chat_id, args.draft_id, text,
+                                     rtl=args.rtl,
+                                     markdown=args.markdown)
+        elif args.command == "edit_rich":
+            require_allowed_chat(args.chat_id, "edit_rich")
+            text = args.text
+            if text == "-":
+                text = sys.stdin.read()
+            result = edit_rich(args.chat_id, args.message_id, text,
+                               rtl=args.rtl, markdown=args.markdown)
         elif args.command == "send_photo":
             require_allowed_chat(args.chat_id, "send_photo")
             result = send_photo(args.chat_id, args.photo_path,
