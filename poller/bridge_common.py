@@ -78,8 +78,19 @@ CONFIRM_COMMANDS = {
 }
 EPHEMERAL_COMMANDS = {"quiz"}
 SETTINGS_COMMANDS = {"lock", "mode", "unlock"}
+# Owner mechanical controls: /stop cancels the work currently
+# in progress, /stopall cancels everything in progress and
+# queued, /language shows or changes the bot's fixed-string
+# language, and /version reports the bridge version. They act
+# mechanically at the poller/helper level (a stop marker the
+# delivery path honours; a settings write; a fixed reply), so
+# they are classified here and are never blocked by locked
+# mode — pausing writes must never disable the owner's brake
+# or their language switch.
+CONTROL_COMMANDS = {"stop", "stopall", "language", "version"}
 KNOWN_COMMANDS = (READ_ONLY_COMMANDS | CONFIRM_COMMANDS
-                  | EPHEMERAL_COMMANDS | SETTINGS_COMMANDS)
+                  | EPHEMERAL_COMMANDS | SETTINGS_COMMANDS
+                  | CONTROL_COMMANDS)
 
 
 def _gate_class(command):
@@ -91,6 +102,8 @@ def _gate_class(command):
         return "ephemeral"
     if command in SETTINGS_COMMANDS:
         return "settings"
+    if command in CONTROL_COMMANDS:
+        return "control"
     return "unknown"
 
 
@@ -113,7 +126,8 @@ def parse_typed_command(text, locked=False):
     if command not in KNOWN_COMMANDS:
         return command, args, "command_unknown", "unknown"
     gate = _gate_class(command)
-    if locked and gate != "read_only" and command != "unlock":
+    if locked and gate not in ("read_only", "control") \
+            and command != "unlock":
         return command, args, "command_blocked", "blocked"
     return command, args, "command", gate
 
@@ -137,6 +151,266 @@ def apply_command_gate(payload, locked=False):
     payload["command_class"] = command_class
     payload["gate_class"] = gate
     return payload
+
+
+# --- Stop marker ------------------------------------------------------
+# The poller writes stop.json when the owner sends /stop or
+# /stopall; the delivery path (bin/telegram.py) reads it before
+# sending a turn's answer and suppresses answers for stopped
+# keys. Keys accumulate across stops (bounded): a later stop
+# must never un-cancel an earlier one just because its worker
+# was slow to reach the delivery path.
+STOP_MARKER_FILE = "stop.json"
+MAX_STOPPED_KEYS = 200
+
+
+def stop_marker_path(runtime_dir):
+    return os.path.join(runtime_dir, STOP_MARKER_FILE)
+
+
+def write_stop_marker(runtime_dir, scope, chat_id, stop_message_id,
+                      stopped_keys, now=None):
+    """Record a stop in runtime/stop.json, merging with any
+    previous marker's keys. Returns the marker dict written."""
+    existing = load_stop_marker(runtime_dir) or {}
+    merged = list(existing.get("stopped_keys") or [])
+    for key in stopped_keys:
+        if key not in merged:
+            merged.append(key)
+    marker = {
+        "scope": scope,
+        "chat_id": chat_id,
+        "stop_message_id": stop_message_id,
+        "stopped_keys": merged[-MAX_STOPPED_KEYS:],
+        "ts": time.time() if now is None else float(now),
+    }
+    atomic_write_json(stop_marker_path(runtime_dir), marker)
+    return marker
+
+
+def load_stop_marker(runtime_dir):
+    """Load stop.json, or None when absent/corrupt. A corrupt
+    marker means "no stop recorded" (fail open for delivery,
+    never crash a send on a bad file)."""
+    if not runtime_dir:
+        return None
+    data = load_json_file(stop_marker_path(runtime_dir))
+    if not isinstance(data, dict):
+        return None
+    keys = data.get("stopped_keys")
+    if not isinstance(keys, list):
+        return None
+    return data
+
+
+def stopped_key_set(marker):
+    """The stopped handled-keys of a marker dict as a set of
+    strings (empty for a missing/malformed marker)."""
+    if not isinstance(marker, dict):
+        return set()
+    keys = marker.get("stopped_keys")
+    if not isinstance(keys, list):
+        return set()
+    return {k for k in keys if isinstance(k, str)}
+
+
+def is_key_stopped(runtime_dir, key):
+    """True when `key` (a handled key like '123:456') was
+    cancelled by a /stop or /stopall recorded in runtime_dir."""
+    return str(key) in stopped_key_set(load_stop_marker(runtime_dir))
+
+
+# --- Version ------------------------------------------------------------
+def bridge_version():
+    """The bridge version, read from the VERSION file at the
+    repo root (the single source of truth update.sh reports).
+    Falls back to "unknown" — a missing file must never crash
+    a component that only wants to display the version."""
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "VERSION")
+    try:
+        with open(path, encoding="utf-8") as f:
+            version = f.read().strip()
+    except OSError:
+        return "unknown"
+    return version or "unknown"
+
+
+# --- Locales --------------------------------------------------------------
+# Every fixed string the bot itself sends (thinking status lines,
+# the stop notice, command-menu descriptions, menu button labels,
+# the /language and /version replies) lives in locales/<code>.json
+# at the repo root — never hard-coded in a component. The active
+# language is chosen at install time (setup.sh writes "language"
+# into runtime/config.json) and can be changed at any moment with
+# /language, which stores it in runtime/settings.json (settings
+# win over config). Components read it dynamically on each use,
+# so a change takes effect without a restart. A missing key in
+# the active language falls back to English, then to Persian
+# (the project's first language), then to the key itself.
+DEFAULT_LANGUAGE = "fa"
+FALLBACK_LANGUAGES = ("en", "fa")
+_LANGUAGE_RE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?")
+_locale_cache = {}
+
+
+def locales_dir():
+    """The locales directory: BRIDGE_LOCALES_DIR when set (the
+    test suite points it at fixture locales), else the repo's
+    locales/ next to poller/ and bin/."""
+    override = os.environ.get("BRIDGE_LOCALES_DIR")
+    if override:
+        return override
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "locales")
+
+
+def normalize_language(code):
+    """Normalize a language code ('EN', 'en_US', ' fa ') to its
+    canonical lowercase-hyphen form, or None when the value is
+    not a plausible code. Only ever used to build a file name
+    inside the locales dir, and the strict shape keeps a crafted
+    code ('../x') from escaping it."""
+    if not isinstance(code, str):
+        return None
+    cleaned = code.strip().lower().replace("_", "-")
+    if _LANGUAGE_RE.fullmatch(cleaned):
+        return cleaned
+    return None
+
+
+def _locale_candidates(code):
+    """File codes to try for a normalized code: the full code,
+    then its primary subtag ('pt-br' -> 'pt')."""
+    yield code
+    primary = code.split("-", 1)[0]
+    if primary != code:
+        yield primary
+
+
+def available_languages(directory=None):
+    """Sorted language codes that have a locale file."""
+    directory = directory or locales_dir()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    codes = []
+    for name in names:
+        if name.endswith(".json"):
+            code = normalize_language(name[:-len(".json")])
+            if code and os.path.isfile(os.path.join(directory, name)):
+                codes.append(code)
+    return sorted(set(codes))
+
+
+def _load_locale_file(code, directory):
+    """One locale file as a dict ({} when missing/corrupt),
+    cached by (path, mtime, size) so a long-lived process picks
+    up an edited or newly added locale without a restart."""
+    path = os.path.join(directory, code + ".json")
+    try:
+        st = os.stat(path)
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    cached = _locale_cache.get(path)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    data = load_json_file(path) or {}
+    _locale_cache[path] = (stamp, data)
+    return data
+
+
+def load_locale(code, directory=None):
+    """The merged string table for a language: Persian base,
+    English over it, the requested language on top — so any key
+    a partial locale omits still resolves. Unknown codes simply
+    resolve to the fallback table."""
+    directory = directory or locales_dir()
+    merged = {}
+    # Apply order is the reverse of preference: least-preferred
+    # fallback first, the requested language last (on top) —
+    # even when the requested language is itself a fallback
+    # (asking for 'fa' must not let 'en' paint over it).
+    requested = []
+    normalized = normalize_language(code)
+    if normalized:
+        requested = list(_locale_candidates(normalized))
+    chain = [item for item in reversed(FALLBACK_LANGUAGES)
+             if item not in requested] + requested
+    for item in chain:
+        merged.update(_load_locale_file(item, directory))
+    return merged
+
+
+def current_language(runtime_dir=None):
+    """The active bot language: runtime/settings.json wins
+    (that is where /language writes), then runtime/config.json
+    (the install-time choice), then the Persian default. Read
+    fresh on every call, so a /language change is live at once.
+    An invalid stored value falls through to the next source."""
+    for name in ("settings.json", "config.json"):
+        if not runtime_dir:
+            break
+        data = load_json_file(os.path.join(runtime_dir, name)) or {}
+        code = normalize_language(data.get("language"))
+        if code:
+            return code
+    return DEFAULT_LANGUAGE
+
+
+def get_string(key, language=None, runtime_dir=None, directory=None,
+               **fmt):
+    """One fixed bot string in the active (or given) language,
+    with {placeholders} filled from fmt. A missing key resolves
+    through the fallback chain and finally to the key itself —
+    a locale gap must never crash a send."""
+    if language is None:
+        language = current_language(runtime_dir)
+    value = load_locale(language, directory).get(key)
+    if not isinstance(value, str):
+        value = key
+    if fmt:
+        try:
+            return value.format(**fmt)
+        except (KeyError, IndexError, ValueError):
+            return value
+    return value
+
+
+def locale_thinking_lines(language=None, runtime_dir=None,
+                          directory=None):
+    """The locale's thinking status lines as a tuple of
+    (after_seconds, text) pairs sorted by time, or None when
+    the locale carries no valid lines (the caller then keeps
+    its built-in defaults)."""
+    if language is None:
+        language = current_language(runtime_dir)
+    raw = load_locale(language, directory).get("thinking_lines")
+    if not raw:
+        return None
+    lines = []
+    try:
+        for after, text in raw:
+            lines.append((float(after), str(text)))
+    except (TypeError, ValueError):
+        return None
+    if not lines or any(not text for _, text in lines):
+        return None
+    lines.sort(key=lambda pair: pair[0])
+    return tuple(lines)
+
+
+def locale_is_rtl(language=None, runtime_dir=None, directory=None):
+    """True when the active language renders right-to-left
+    (the locale's "rtl" flag; Persian by default)."""
+    if language is None:
+        language = current_language(runtime_dir)
+    value = load_locale(language, directory).get("rtl")
+    return value if isinstance(value, bool) else language == "fa"
 
 
 def _dict(value):

@@ -62,6 +62,8 @@ Route only `command_class: command` entries as commands, using `parsed_command` 
 - `/tasks`, `/reminders`: tracked work and scheduled reminders.
 - `/privacy`: explain what bridge runtime data exists and what is never stored.
 - `/lock`, `/mode <short|deep|study|code>`, `/unlock`: typed settings commands handled by the settings rules above. `/mode` changes verbosity/tool depth only, never safety gates.
+- `/stop`, `/stopall`: mechanical owner controls handled by the poller itself (gate class `control`); they are never blocked by locked mode and never reach you as a turn — the poller records a stop marker, and the helper suppresses the cancelled turn's answer (only the localized stop notice is delivered). If your current turn's final send reports `stopped: true`, the turn is over: do not retry, resend, or explain.
+- `/language [code]`, `/version`: mechanical controls handled by the poller itself (gate class `control`); never blocked by locked mode and never a turn. `/language` shows or changes the bot's fixed-string language (stored in `settings.json`; wake entries carry the active code as `language`), and `/version` reports the bridge version. Updating the bridge itself only ever happens through `update.sh` on the host, never from inside the bot.
 
 Menu callbacks: `cmd:main`, `cmd:study`, and `cmd:app` send the matching predefined menu. Other `cmd:<name>` callbacks route like the matching read-only command, `/quiz`, or a preview flow below. In locked mode, menu callbacks other than status/menu are refused.
 

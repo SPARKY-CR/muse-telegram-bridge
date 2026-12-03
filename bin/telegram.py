@@ -192,7 +192,7 @@ MENUS = {
 # owner's chat. Only the revised Phase 1/2 surface is listed;
 # deferred external/destructive commands are absent on purpose.
 BOT_COMMANDS = [
-    {"command": "start", "description": "شروع و منوی اصلی"},
+    {"command": "start", "description": "شروع"},
     {"command": "menu", "description": "منوی اصلی"},
     {"command": "help", "description": "راهنمای فرمان‌ها"},
     {"command": "status", "description": "وضعیت پل و مصرف"},
@@ -217,7 +217,90 @@ BOT_COMMANDS = [
     {"command": "lock", "description": "قفل‌کردن فرمان‌های نوشتنی"},
     {"command": "mode", "description": "حالت پاسخ: کوتاه، عمیق، مطالعه، کد"},
     {"command": "unlock", "description": "بازکردن قفل فرمان‌ها"},
+    {"command": "stop", "description": "توقف کار در حال انجام"},
+    {"command": "stopall", "description": "توقف همه‌ی کارها و صف"},
+    {"command": "language", "description": "تغییر زبان ربات"},
+    {"command": "version", "description": "نسخه‌ی فعلی پل"},
 ]
+
+# Command names in menu order; descriptions live in the locales
+# (cmd_<name>_desc), so the registered menu follows the active
+# language. BOT_COMMANDS above is the Persian default rendering.
+BOT_COMMAND_NAMES = [entry["command"] for entry in BOT_COMMANDS]
+
+
+def bot_commands(language=None, runtime_dir=None):
+    """The setMyCommands payload in the active language.
+
+    Descriptions come from locales/<code>.json; a language whose
+    locale lacks a description falls back through the locale
+    chain, and the Persian default above is the last resort. For
+    the default language the shipped BOT_COMMANDS list is
+    returned verbatim."""
+    if language is None:
+        language = bridge_common.current_language(
+            runtime_dir or _bridge_runtime_dir())
+    if language == bridge_common.DEFAULT_LANGUAGE:
+        return [dict(entry) for entry in BOT_COMMANDS]
+    strings = bridge_common.load_locale(language)
+    commands = []
+    for entry in BOT_COMMANDS:
+        description = strings.get("cmd_%s_desc" % entry["command"])
+        if not isinstance(description, str) or not description:
+            description = entry["description"]
+        commands.append({"command": entry["command"],
+                         "description": description})
+    return commands
+
+
+def menus(language=None, runtime_dir=None):
+    """The predefined inline keyboards in the active language.
+
+    Button labels come from the locales (menu_* keys); MENUS
+    above is the Persian default rendering and is returned
+    verbatim for the default language."""
+    if language is None:
+        language = bridge_common.current_language(
+            runtime_dir or _bridge_runtime_dir())
+    if language == bridge_common.DEFAULT_LANGUAGE:
+        return MENUS
+    strings = bridge_common.load_locale(language)
+
+    def label(key, default):
+        value = strings.get(key)
+        return value if isinstance(value, str) and value else default
+
+    def button(key, default, data):
+        return {"text": label(key, default), "callback_data": data}
+
+    return {
+        "main": {"inline_keyboard": [
+            [button("menu_today", "📅 امروز", "cmd:today"),
+             button("menu_status", "📊 وضعیت", "cmd:status")],
+            [button("menu_study", "🎓 مطالعه", "cmd:study"),
+             button("menu_app", "🧩 اپ", "cmd:app")],
+            [button("menu_help", "❓ راهنما", "cmd:help")],
+        ]},
+        "study": {"inline_keyboard": [
+            [button("menu_books", "📚 مطالعه", "cmd:study"),
+             button("menu_quiz", "🧠 آزمون", "cmd:quiz")],
+            [button("menu_schedule", "📅 برنامه", "cmd:schedule")],
+            [button("menu_home", "🏠 اصلی", "cmd:main")],
+        ]},
+        "app": {"inline_keyboard": [
+            [button("menu_chats", "💬 چت‌ها", "cmd:chats"),
+             button("menu_goals", "🎯 هدف‌ها", "cmd:goals")],
+            [button("menu_tasks", "✅ کارها", "cmd:tasks"),
+             button("menu_reminders", "⏰ یادآوری‌ها", "cmd:reminders")],
+            [button("menu_home", "🏠 اصلی", "cmd:main")],
+        ]},
+        "admin": {"inline_keyboard": [
+            [button("menu_health", "🩺 سلامت", "cmd:health"),
+             button("menu_status", "📊 وضعیت", "cmd:status")],
+            [button("menu_privacy", "🔒 حریم خصوصی", "cmd:privacy")],
+            [button("menu_home", "🏠 اصلی", "cmd:main")],
+        ]},
+    }
 
 
 def get_token():
@@ -931,7 +1014,7 @@ def _send_chunks(chat_id, chunks, reply_to=None, markup=None,
 
 def send_text(chat_id, text, reply_to=None, markup=None,
               parse_mode=None, protect_content=False,
-              strip_urls_flag=False):
+              strip_urls_flag=False, skip_stop_check=False):
     """Send text, splitting plain text at the 4096-character
     limit. HTML is sanitized first and sent only when its
     visible length fits in one message, so a tag is never split
@@ -939,7 +1022,15 @@ def send_text(chat_id, text, reply_to=None, markup=None,
     plain text, and only Telegram's explicit can't-parse-
     entities rejection retries once as stripped plain text.
     With strip_urls_flag, bare URLs are removed before any
-    sanitizing or splitting, so no chunk can carry one."""
+    sanitizing or splitting, so no chunk can carry one. When
+    reply_to names a turn the owner cancelled with /stop, the
+    text is suppressed and only the stop notice goes out (the
+    notice itself passes skip_stop_check, or it would suppress
+    itself)."""
+    if reply_to is not None and not skip_stop_check \
+            and _key_stopped(f"{chat_id}:{reply_to}"):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return [{"ok": True, "result": {"stopped": True}}]
     if parse_mode not in (None, "HTML"):
         raise ValueError(f"unsupported parse_mode: {parse_mode!r}")
     if strip_urls_flag:
@@ -1031,6 +1122,11 @@ def send_rich(chat_id, html_text, reply_to=None, rtl=False,
     a thinking draft, pass draft_id: the activity log records it
     as finalizing THAT draft, so the poller's animator stops for
     it and not for unrelated sends (finding 1)."""
+    if draft_id is not None and _key_stopped(f"{chat_id}:{draft_id}"):
+        # This send would finalize a cancelled turn's thinking
+        # draft: suppress the answer, deliver only the notice.
+        _send_stop_notice(chat_id, reply_to=reply_to or draft_id)
+        return {"ok": True, "result": {"stopped": True}}
     if strip_urls_flag:
         html_text = strip_urls(html_text)
     params = {"chat_id": chat_id,
@@ -1077,6 +1173,9 @@ def send_rich_draft(chat_id, draft_id, text, rtl=False,
     disappears. Drafts may use the draft-only <tg-thinking> block.
     Every successful write is mirrored to a sidecar file so the
     poller's animator can guard the draft (finding 3)."""
+    if _key_stopped(f"{int(chat_id)}:{int(draft_id)}"):
+        # A cancelled turn stops streaming partials at once.
+        return {"ok": True, "result": {"stopped": True}}
     params = {"chat_id": int(chat_id), "draft_id": int(draft_id),
               "rich_message": _rich_message(text, rtl, markdown)}
     result = call("sendRichMessageDraft", params, timeout=30)
@@ -1087,6 +1186,15 @@ def send_rich_draft(chat_id, draft_id, text, rtl=False,
 def edit_rich(chat_id, message_id, text, rtl=False, markdown=False):
     """Replace a message with Rich Message content, via the
     rich_message parameter of editMessageText (Bot API 10.1)."""
+    source_key = _placeholder_source_key(chat_id, int(message_id))
+    if source_key and _key_stopped(source_key):
+        # Editing a cancelled turn's placeholder into its
+        # answer: suppress it and put the notice in its place.
+        try:
+            return edit_text(chat_id, int(message_id), stop_notice())
+        except Exception:  # noqa: BLE001 - fall back to a notice
+            _send_stop_notice(chat_id)
+            return {"ok": True, "result": {"stopped": True}}
     params = {"chat_id": chat_id, "message_id": int(message_id),
               "rich_message": _rich_message(text, rtl, markdown)}
     return call("editMessageText", params, timeout=60)
@@ -1102,13 +1210,23 @@ def _caption_fields(chat_id, caption=None, parse_mode=None):
     return fields
 
 
-def send_photo(chat_id, photo_path, caption=None, parse_mode=None):
+def send_photo(chat_id, photo_path, caption=None, parse_mode=None,
+               reply_to=None):
     """Send a photo from the send/outbox allow-list. An HTML
     caption rejected for entity parsing retries once as plain
-    stripped text, so the photo still arrives."""
+    stripped text, so the photo still arrives. When reply_to
+    names a turn the owner cancelled with /stop, the photo is
+    suppressed and only the stop notice goes out."""
+    if reply_to is not None \
+            and _key_stopped(f"{chat_id}:{reply_to}"):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return {"ok": True, "result": {"stopped": True}}
     if parse_mode not in (None, "HTML"):
         raise ValueError(f"unsupported parse_mode: {parse_mode!r}")
     fields = _caption_fields(chat_id, caption, parse_mode)
+    if reply_to is not None:
+        fields["reply_to_message_id"] = reply_to
+        fields["allow_sending_without_reply"] = "true"
     try:
         return call_multipart("sendPhoto", fields, "photo", photo_path)
     except urllib.error.HTTPError as exc:
@@ -1117,6 +1235,9 @@ def send_photo(chat_id, photo_path, caption=None, parse_mode=None):
             raise
         plain_fields = _caption_fields(
             chat_id, strip_html_tags(caption))
+        if reply_to is not None:
+            plain_fields["reply_to_message_id"] = reply_to
+            plain_fields["allow_sending_without_reply"] = "true"
         return call_multipart("sendPhoto", plain_fields, "photo",
                               photo_path)
 
@@ -1159,16 +1280,25 @@ def _validate_document_path(document_path):
 
 
 def send_document(chat_id, document_path, caption=None,
-                  parse_mode=None):
+                  parse_mode=None, reply_to=None):
     """Send a document from the send/outbox allow-list (50 MB
     cap, regular files only, no symlinks). The outbox copy is
     deleted after a successful send so generated files do not
     linger. An HTML caption rejected for entity parsing retries
-    once as plain stripped text."""
+    once as plain stripped text. When reply_to names a turn the
+    owner cancelled with /stop, the document is suppressed and
+    only the stop notice goes out."""
+    if reply_to is not None \
+            and _key_stopped(f"{chat_id}:{reply_to}"):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return {"ok": True, "result": {"stopped": True}}
     if parse_mode not in (None, "HTML"):
         raise ValueError(f"unsupported parse_mode: {parse_mode!r}")
     real = _validate_document_path(document_path)
     fields = _caption_fields(chat_id, caption, parse_mode)
+    if reply_to is not None:
+        fields["reply_to_message_id"] = reply_to
+        fields["allow_sending_without_reply"] = "true"
     try:
         result = call_multipart(
             "sendDocument", fields, "document", real,
@@ -1179,6 +1309,9 @@ def send_document(chat_id, document_path, caption=None,
             raise
         plain_fields = _caption_fields(
             chat_id, strip_html_tags(caption))
+        if reply_to is not None:
+            plain_fields["reply_to_message_id"] = reply_to
+            plain_fields["allow_sending_without_reply"] = "true"
         result = call_multipart(
             "sendDocument", plain_fields, "document", real,
             max_bytes=MAX_DOCUMENT_BYTES, require_image=False)
@@ -1237,7 +1370,13 @@ def send_voice(chat_id, voice_path, caption=None, parse_mode=None,
     allow-list (10 MB cap, regular files only, no symlinks).
     The outbox copy is deleted after a successful send. An HTML
     caption rejected for entity parsing retries once as plain
-    stripped text."""
+    stripped text. When reply_to names a turn the owner
+    cancelled with /stop, the voice note is suppressed and only
+    the stop notice goes out."""
+    if reply_to is not None \
+            and _key_stopped(f"{chat_id}:{reply_to}"):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return {"ok": True, "result": {"stopped": True}}
     if parse_mode not in (None, "HTML"):
         raise ValueError(f"unsupported parse_mode: {parse_mode!r}")
     real = _validate_voice_path(voice_path)
@@ -1303,7 +1442,13 @@ def voice_reply(chat_id, lang, text, caption=None, reply_to=None):
     send it as a Telegram voice note. Persian text uses the
     fa voice, English the en voice. Empty or overlong text is
     refused. Temp WAV/OGG files live in the outbox and are
-    always cleaned up."""
+    always cleaned up. When reply_to names a turn the owner
+    cancelled with /stop, synthesis never runs and only the
+    stop notice goes out."""
+    if reply_to is not None \
+            and _key_stopped(f"{chat_id}:{reply_to}"):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return {"ok": True, "result": {"stopped": True}}
     if text is None or not str(text).strip():
         raise ValueError("voice_reply refused: empty text")
     text = str(text).strip()
@@ -1360,7 +1505,7 @@ def set_commands():
         raise ValueError(
             "set_commands refused: no configured owner chat id")
     return call("setMyCommands", {
-        "commands": BOT_COMMANDS,
+        "commands": bot_commands(),
         "scope": {"type": "chat", "chat_id": owner},
     })
 
@@ -1499,6 +1644,8 @@ def bridge_status(runtime_dir=None, now=None):
     except OSError:
         inbox_bytes = 0
     return {
+        "version": bridge_common.bridge_version(),
+        "language": bridge_common.current_language(runtime),
         "heartbeat_age_secs": heartbeat_age,
         "poller_alive": heartbeat_age is not None
         and heartbeat_age <= 120,
@@ -2155,7 +2302,11 @@ SETTINGS_MODES = {"short", "deep", "study", "code"}
 
 def settings_get(runtime_dir=None):
     """Runtime settings with safe defaults (mode short,
-    locked false). Invalid stored values fall back to defaults."""
+    locked false, language = the install-time config choice or
+    the Persian default). Invalid stored values fall back to
+    defaults. The language resolves through bridge_common, so
+    settings.json wins over config.json exactly like everywhere
+    else."""
     path = _runtime_file("settings.json", runtime_dir,
                          "TELEGRAM_SETTINGS_FILE")
     data = bridge_common.load_json_file(path) or {}
@@ -2163,12 +2314,17 @@ def settings_get(runtime_dir=None):
         else "short"
     locked = data.get("locked") if isinstance(
         data.get("locked"), bool) else False
-    return {"mode": mode, "locked": locked}
+    runtime = runtime_dir or os.path.dirname(path)
+    return {"mode": mode, "locked": locked,
+            "language": bridge_common.current_language(runtime)}
 
 
-def settings_set(mode=None, locked=None, runtime_dir=None):
+def settings_set(mode=None, locked=None, language=None,
+               runtime_dir=None):
     """Update runtime settings under a lock with an atomic
-    write. Returns the stored settings."""
+    write. Returns the stored settings. A language must be a
+    valid code AND have a locale file — /language can never
+    strand the bot on a language it has no strings for."""
     current = settings_get(runtime_dir)
     if mode is not None:
         if mode not in SETTINGS_MODES:
@@ -2178,10 +2334,22 @@ def settings_set(mode=None, locked=None, runtime_dir=None):
         if not isinstance(locked, bool):
             raise ValueError("settings_set refused: locked must be bool")
         current["locked"] = locked
+    if language is not None:
+        code = bridge_common.normalize_language(language)
+        if not code or code not in bridge_common.available_languages():
+            raise ValueError(
+                f"settings_set refused: bad language {language!r}")
+        current["language"] = code
     path = _runtime_file("settings.json", runtime_dir,
                          "TELEGRAM_SETTINGS_FILE")
+    stored = bridge_common.load_json_file(path) or {}
+    if language is None and "language" not in stored:
+        # Do not pin the config/default language into settings
+        # as a side effect of an unrelated update: settings only
+        # carries a language once one is chosen with /language.
+        current.pop("language", None)
     _write_json_locked(path, current)
-    return dict(current)
+    return settings_get(runtime_dir)
 
 
 def poller_running(lock_path=None):
@@ -2237,6 +2405,62 @@ def turn_begin(key):
     return {"key": key, "acked": True, "settings": settings_get()}
 
 
+STOP_NOTICE = "⏹ متوقف شد"
+
+
+def stop_notice(runtime_dir=None):
+    """The stop notice in the active language (STOP_NOTICE is
+    the Persian default). Read dynamically, so a /language
+    change localizes the very next notice."""
+    return bridge_common.get_string(
+        "stopped_notice",
+        runtime_dir=runtime_dir or _bridge_runtime_dir())
+
+
+def _key_stopped(key):
+    """True when the owner cancelled this turn with /stop or
+    /stopall (the poller recorded the key in runtime/stop.json).
+    Checked on every delivery path that can finalize a turn, so
+    a cancelled answer never reaches the chat."""
+    try:
+        return bridge_common.is_key_stopped(_bridge_runtime_dir(), key)
+    except Exception:  # noqa: BLE001 - a bad marker never blocks
+        return False
+
+
+def _placeholder_source_key(chat_id, placeholder_id):
+    """Reverse-lookup a placeholder message id in
+    runtime/placeholders.json: returns the source handled key
+    ('chat:message') the placeholder belongs to, or None. Used
+    so edit_rich on a stopped turn's placeholder is blocked
+    just like a direct reply."""
+    try:
+        path = os.path.join(_bridge_runtime_dir(), "placeholders.json")
+        data = bridge_common.load_json_file(path) or {}
+    except Exception:  # noqa: BLE001 - best-effort lookup
+        return None
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.startswith(f"{chat_id}:"):
+            continue
+        if isinstance(value, dict):
+            if value.get("placeholder_message_id") == placeholder_id:
+                return key
+        elif value == placeholder_id:
+            return key
+    return None
+
+
+def _send_stop_notice(chat_id, reply_to=None):
+    """Send the one short notice a stopped turn gets instead of
+    its answer. Best-effort: returns True when it was sent."""
+    try:
+        send_text(chat_id, stop_notice(), reply_to=reply_to,
+                  skip_stop_check=True)
+        return True
+    except Exception:  # noqa: BLE001 - notice is best-effort
+        return False
+
+
 def reply(key, text, rtl=False, markdown=False, protect_content=False,
           strip_urls_flag=False):
     """One-call turn end (fast lane): send the final rich answer
@@ -2254,6 +2478,17 @@ def reply(key, text, rtl=False, markdown=False, protect_content=False,
     chat_id, message_id = _parse_turn_key(key)
     outcome = {"key": key, "sent": False, "fallback": False,
                "handled": False, "error": None}
+    if _key_stopped(key):
+        # The owner cancelled this turn (/stop or /stopall):
+        # the answer is suppressed, only the stop notice is
+        # delivered, and the key is still marked handled so the
+        # turn never redelivers.
+        outcome["stopped"] = True
+        outcome["notice_sent"] = _send_stop_notice(
+            chat_id, reply_to=message_id)
+        mark_handled(key)
+        outcome["handled"] = True
+        return outcome
     try:
         send_rich(chat_id, text, reply_to=message_id, rtl=rtl,
                   protect_content=protect_content,
@@ -2364,6 +2599,8 @@ def main(argv=None):
     p_photo.add_argument("caption", nargs="?", default=None)
     p_photo.add_argument("--parse-mode", default=None, choices=["HTML"],
                          help="Format the caption as Telegram HTML")
+    p_photo.add_argument("--reply-to", type=int, default=None,
+                         help="Message id to reply to")
 
     p_doc = sub.add_parser("send_document",
                            help="Send a document from a file")
@@ -2372,6 +2609,8 @@ def main(argv=None):
     p_doc.add_argument("caption", nargs="?", default=None)
     p_doc.add_argument("--parse-mode", default=None, choices=["HTML"],
                        help="Format the caption as Telegram HTML")
+    p_doc.add_argument("--reply-to", type=int, default=None,
+                       help="Message id to reply to")
 
     p_voice = sub.add_parser("send_voice",
                              help="Send an OGG voice note from a file")
@@ -2552,6 +2791,9 @@ def main(argv=None):
                                 choices=sorted(SETTINGS_MODES))
     p_settings_set.add_argument("--locked", default=None,
                                 choices=["true", "false"])
+    p_settings_set.add_argument("--language", default=None,
+                                help="Bot language code (a locale "
+                                     "must exist for it)")
     p_settings_set.add_argument("--runtime-dir", default=None)
 
     p_setwh = sub.add_parser("setwebhook", help="Register a webhook URL")
@@ -2591,7 +2833,7 @@ def main(argv=None):
                 text = sys.stdin.read()
             markup = None
             if args.menu:
-                markup = MENUS[args.menu]
+                markup = menus()[args.menu]
             elif args.markup:
                 markup = json.loads(args.markup)
             try:
@@ -2648,12 +2890,14 @@ def main(argv=None):
             require_allowed_chat(args.chat_id, "send_photo")
             result = send_photo(args.chat_id, args.photo_path,
                                 caption=args.caption,
-                                parse_mode=args.parse_mode)
+                                parse_mode=args.parse_mode,
+                                reply_to=args.reply_to)
         elif args.command == "send_document":
             require_allowed_chat(args.chat_id, "send_document")
             result = send_document(args.chat_id, args.document_path,
                                    caption=args.caption,
-                                   parse_mode=args.parse_mode)
+                                   parse_mode=args.parse_mode,
+                                   reply_to=args.reply_to)
         elif args.command == "send_voice":
             require_allowed_chat(args.chat_id, "send_voice")
             result = send_voice(args.chat_id, args.voice_path,
@@ -2724,7 +2968,8 @@ def main(argv=None):
             # failed the key is still marked handled (see reply),
             # but the CLI must not claim success.
             result = {"ok": bool(outcome.get("sent")
-                                 or outcome.get("fallback")),
+                                 or outcome.get("fallback")
+                                 or outcome.get("notice_sent")),
                       "result": outcome}
         elif args.command == "set_commands":
             result = set_commands()
@@ -2785,6 +3030,7 @@ def main(argv=None):
                 locked = args.locked == "true"
             result = {"ok": True, "result": settings_set(
                 mode=args.mode, locked=locked,
+                language=args.language,
                 runtime_dir=args.runtime_dir)}
         elif args.command == "setwebhook":
             params = {"url": args.url}

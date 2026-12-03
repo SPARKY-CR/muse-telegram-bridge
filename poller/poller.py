@@ -467,14 +467,18 @@ THINKING_LINES = (
 )
 
 
+_thinking_override = False
+
+
 def _apply_thinking_lines(config):
     """Apply the optional config.json "thinking_lines" override.
 
     Expected shape: [[after_seconds, "text"], ...]. Returns True
     when a valid override replaced THINKING_LINES; any malformed
     value is ignored (returns False) so a config typo can never
-    break the thinking draft."""
-    global THINKING_LINES
+    break the thinking draft. A config override wins over the
+    locale's lines (it is the owner's explicit per-bot choice)."""
+    global THINKING_LINES, _thinking_override
     raw = (config or {}).get("thinking_lines")
     if not raw:
         return False
@@ -488,12 +492,29 @@ def _apply_thinking_lines(config):
         return False
     lines.sort(key=lambda pair: pair[0])
     THINKING_LINES = tuple(lines)
+    _thinking_override = True
     return True
 
 
-def _thinking_html(dots, elapsed=0):
-    line = THINKING_LINES[0][1]
-    for limit, text in THINKING_LINES:
+def _active_thinking_lines(runtime_dir=None):
+    """The thinking lines for the next message: the config
+    override when one was applied, else the active language's
+    locale lines (read dynamically, so /language localizes the
+    very next thinking draft), else the shipped defaults."""
+    if _thinking_override:
+        return THINKING_LINES
+    if runtime_dir:
+        lines = bridge_common.locale_thinking_lines(
+            runtime_dir=runtime_dir)
+        if lines:
+            return lines
+    return THINKING_LINES
+
+
+def _thinking_html(dots, elapsed=0, lines=None):
+    lines = lines or THINKING_LINES
+    line = lines[0][1]
+    for limit, text in lines:
         if elapsed >= limit:
             line = text
     return f"<p>{line}{dots}</p>"
@@ -859,7 +880,8 @@ def _animate_thinking(chat_id, draft_id, runtime_dir, log_path):
                         frame % len(_THINKING_FRAMES)]
                     frame += 1
                     status = _thinking_html(
-                        dots, time.time() - started)
+                        dots, time.time() - started,
+                        lines=_active_thinking_lines(runtime_dir))
                     outcome = _animator_send_frame(
                         chat_id, draft_id, runtime_dir, started,
                         guarding=False, status_html=status)
@@ -875,7 +897,9 @@ def _animate_thinking(chat_id, draft_id, runtime_dir, log_path):
                     continue
                 dots = _THINKING_FRAMES[frame % len(_THINKING_FRAMES)]
                 frame += 1
-                status = _thinking_html(dots, time.time() - started)
+                status = _thinking_html(
+                    dots, time.time() - started,
+                    lines=_active_thinking_lines(runtime_dir))
                 outcome = _animator_send_frame(
                     chat_id, draft_id, runtime_dir, started,
                     guarding=guarding, status_html=status)
@@ -904,6 +928,263 @@ def _animate_thinking(chat_id, draft_id, runtime_dir, log_path):
         _cleanup_draft_sidecar(runtime_dir, draft_id)
 
 
+def _handled_keys(handled_path):
+    try:
+        with open(handled_path, encoding="utf-8",
+                  errors="replace") as f:
+            return {line.strip() for line in f if line.strip()}
+    except OSError:
+        return set()
+
+
+def _payload_key(payload):
+    """The handled key for a classified payload (mirrors
+    scan_inbox.handled_key): 'chat:message' for messages,
+    'chat:cb:<id>' for callbacks, None otherwise."""
+    if not isinstance(payload, dict):
+        return None
+    chat_id = payload.get("chat_id")
+    if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+        return None
+    if payload.get("kind") == "callback":
+        cb_id = payload.get("callback_query_id")
+        return f"{chat_id}:cb:{cb_id}" if cb_id else None
+    message_id = payload.get("message_id")
+    if isinstance(message_id, int) and not isinstance(message_id, bool) \
+            and message_id:
+        return f"{chat_id}:{message_id}"
+    return None
+
+
+def _key_message_id(key):
+    try:
+        return int(str(key).rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        return None
+
+
+def _unhandled_inbox_keys(inbox_path, handled, chat_id, stop_key,
+                          stop_mid, allow_groups=False):
+    """Keys of owner turns still sitting in the inbox: not
+    handled, not the stop command itself, and older than it."""
+    keys = set()
+    for raw in bridge_common.read_inbox_lines(inbox_path):
+        line = bridge_common.decode_inbox_line(raw).strip()
+        if not line:
+            continue
+        try:
+            upd = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        kind, other = bridge_common.classify(
+            upd, chat_id, allow_groups=allow_groups)
+        if kind is None:
+            continue
+        key = _payload_key(other)
+        if key and key != stop_key and key not in handled \
+                and (stop_mid is None
+                     or (_key_message_id(key) or 0) < stop_mid):
+            keys.add(key)
+    return keys
+
+
+def handle_stop_command(runtime_dir, inbox_path, handled_path,
+                        chat_id, payload, allow_groups=False,
+                        log_path=None):
+    """Act on an owner /stop or /stopall at claim time.
+
+    /stop cancels the current turn: the newest in-progress turn
+    (a turn is in progress when the poller opened a thinking
+    placeholder / draft for it and it is not handled yet). The
+    placeholder is created asynchronously, so a /stop claimed
+    in the window before it exists falls back to the newest
+    unhandled inbox turn older than the stop command — that
+    turn IS the current work, and a /stop that cancels nothing
+    while announcing "stopped" is a lie (Claude review). Only
+    when there is genuinely nothing unhandled does /stop cancel
+    nothing, and the caller then sends the different
+    nothing-to-stop notice. /stopall cancels every unhandled
+    turn older than the stop command itself — in progress AND
+    still queued in the inbox. Cancelled keys are recorded in
+    runtime/stop.json (the delivery path in bin/telegram.py
+    suppresses their answers) AND marked handled, so the scan
+    never re-wakes them and their typing keepers/animators
+    exit. The stop command itself is marked handled too: it is
+    mechanical, never a worker turn.
+    Returns the list of cancelled keys."""
+    command = payload.get("parsed_command")
+    stop_key = _payload_key(payload)
+    stop_mid = payload.get("message_id")
+    if not isinstance(stop_mid, int) or isinstance(stop_mid, bool):
+        stop_mid = None
+    handled = _handled_keys(handled_path)
+
+    placeholders = {}
+    try:
+        with open(os.path.join(runtime_dir, "placeholders.json"),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            placeholders = data
+    except (OSError, ValueError):
+        placeholders = {}
+    active = [k for k in placeholders
+              if k not in handled and k != stop_key
+              and (stop_mid is None
+                   or (_key_message_id(k) or 0) < stop_mid)]
+
+    if command == "stopall":
+        queued = set(active) | _unhandled_inbox_keys(
+            inbox_path, handled, chat_id, stop_key, stop_mid,
+            allow_groups=allow_groups)
+        stopped = sorted(queued,
+                         key=lambda k: _key_message_id(k) or 0)
+        scope = "all"
+    else:
+        stopped = []
+        if active:
+            stopped = [max(active,
+                           key=lambda k: _key_message_id(k) or 0)]
+        else:
+            queued = _unhandled_inbox_keys(
+                inbox_path, handled, chat_id, stop_key, stop_mid,
+                allow_groups=allow_groups)
+            if queued:
+                stopped = [max(
+                    queued, key=lambda k: _key_message_id(k) or 0)]
+        scope = "current"
+
+    bridge_common.write_stop_marker(
+        runtime_dir, scope, chat_id, stop_mid, stopped)
+    for key in stopped:
+        try:
+            bridge_common.append_handled(handled_path, key)
+        except (OSError, ValueError):
+            pass
+    if stop_key:
+        try:
+            bridge_common.append_handled(handled_path, stop_key)
+        except (OSError, ValueError):
+            pass
+    if log_path:
+        log_line(log_path,
+                 f"stop command /{command}: cancelled "
+                 f"{len(stopped)} turn(s): {stopped}")
+    return stopped
+
+
+def _send_control_reply(chat_id, reply_to, text, log_path,
+                        fail_label="control reply"):
+    """Best-effort fixed reply for a mechanical control command,
+    sent by the poller itself (the turn never reaches the
+    worker)."""
+    try:
+        telegram.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": text,
+            "reply_to_message_id": reply_to,
+            "allow_sending_without_reply": True,
+        }, timeout=10)
+    except Exception as exc:  # noqa: BLE001 - best-effort notice
+        log_line(log_path, f"{fail_label} failed: {exc}")
+
+
+def _stop_notice_text(stopped, runtime_dir=None):
+    """The notice for a stop command, in the active language:
+    the stopped notice when something was actually cancelled,
+    a different one when there was nothing to stop — the owner
+    must never be told "stopped" for a no-op."""
+    key = "stopped_notice" if stopped else "stop_nothing_notice"
+    return bridge_common.get_string(key, runtime_dir=runtime_dir)
+
+
+def _send_stop_notice(chat_id, stop_message_id, log_path,
+                      runtime_dir=None, stopped=None):
+    """Best-effort stop notice for a stop command, in the active
+    language, sent by the poller itself (the stop turn never
+    reaches the worker)."""
+    text = _stop_notice_text(stopped, runtime_dir=runtime_dir)
+    _send_control_reply(chat_id, stop_message_id, text, log_path,
+                        fail_label="stop notice")
+
+
+def _mark_handled_quietly(handled_path, key):
+    if key:
+        try:
+            bridge_common.append_handled(handled_path, key)
+        except (OSError, ValueError):
+            pass
+
+
+def handle_language_command(runtime_dir, handled_path, payload,
+                            log_path=None):
+    """Act on an owner /language at claim time and return the
+    fixed reply text (in the resulting language).
+
+    No argument: report the current language and the available
+    ones. With a code: switch — the choice is stored in
+    runtime/settings.json via the helper's settings_set (which
+    refuses codes with no locale file), and the command menu is
+    re-registered so its descriptions follow at once. The
+    command itself is marked handled: it is mechanical, never
+    a worker turn, and locked mode never blocks it (gate class
+    control)."""
+    _mark_handled_quietly(handled_path, _payload_key(payload))
+    args = (payload.get("args") or "").strip()
+    available = bridge_common.available_languages()
+    current = bridge_common.current_language(runtime_dir)
+    if not args:
+        strings = bridge_common.load_locale(current)
+        names = ", ".join(
+            "%s (%s)" % (
+                bridge_common.load_locale(code).get(
+                    "language_name", code), code)
+            for code in available)
+        return "\n".join([
+            bridge_common.get_string(
+                "language_current", language=current,
+                name=strings.get("language_name", current),
+                code=current),
+            bridge_common.get_string(
+                "language_available", language=current,
+                languages=names),
+            bridge_common.get_string(
+                "language_usage", language=current),
+        ])
+    code = bridge_common.normalize_language(args.split()[0])
+    if not code or code not in available:
+        return bridge_common.get_string(
+            "language_unknown", language=current,
+            code=args.split()[0], languages=", ".join(available))
+    telegram.settings_set(language=code, runtime_dir=runtime_dir)
+    try:
+        telegram.set_commands()
+    except Exception as exc:  # noqa: BLE001 - menu refresh is
+        # best-effort; the poller re-registers on its next start.
+        if log_path:
+            log_line(log_path,
+                     f"setMyCommands after /language failed: {exc}")
+    if log_path:
+        log_line(log_path,
+                 f"language command: {current} -> {code}")
+    strings = bridge_common.load_locale(code)
+    return bridge_common.get_string(
+        "language_changed", language=code,
+        name=strings.get("language_name", code), code=code)
+
+
+def handle_version_command(runtime_dir, handled_path, payload):
+    """Act on an owner /version at claim time: mark it handled
+    (mechanical, never a worker turn) and return the fixed
+    reply text with the current bridge version. Reporting only
+    — updating always happens through update.sh, never from
+    inside the bot."""
+    _mark_handled_quietly(handled_path, _payload_key(payload))
+    return bridge_common.get_string(
+        "version_text", runtime_dir=runtime_dir,
+        version=bridge_common.bridge_version())
+
+
 def signal_message(chat_id, message_id, runtime_dir, log_path,
                    with_placeholder=False):
     """Read receipt plus typing keeper plus stuck watchdog, all
@@ -929,7 +1210,10 @@ def signal_message(chat_id, message_id, runtime_dir, log_path,
         # into this same draft_id and finalizes with
         # sendRichMessage. Drafts are 30s previews, so if the
         # draft call fails we fall back to a real placeholder
-        # message the worker edits in place.
+        # message the worker edits in place. Lines and direction
+        # follow the active language, read now, per message.
+        lines = _active_thinking_lines(runtime_dir)
+        rtl = bridge_common.locale_is_rtl(runtime_dir=runtime_dir)
         drafted = False
         try:
             # An own frame: the activity log tags it with the
@@ -940,8 +1224,8 @@ def signal_message(chat_id, message_id, runtime_dir, log_path,
                     "chat_id": chat_id,
                     "draft_id": message_id,
                     "rich_message": {
-                        "html": _thinking_html("..."),
-                        "is_rtl": True,
+                        "html": _thinking_html("...", lines=lines),
+                        "is_rtl": rtl,
                     },
                 }, timeout=10)
             drafted = True
@@ -959,8 +1243,8 @@ def signal_message(chat_id, message_id, runtime_dir, log_path,
                 result = telegram.call("sendRichMessage", {
                     "chat_id": chat_id,
                     "rich_message": {
-                        "html": f"<p>{THINKING_LINES[0][1]}...</p>",
-                        "is_rtl": True,
+                        "html": f"<p>{lines[0][1]}...</p>",
+                        "is_rtl": rtl,
                     },
                     "reply_to_message_id": message_id,
                     "allow_sending_without_reply": True,
@@ -1067,6 +1351,10 @@ def signal_target(payload, owner_chat_id):
     from, not in the owner's private chat."""
     if not isinstance(payload, dict) or payload.get("kind") == "callback":
         return None
+    if payload.get("parsed_command") in bridge_common.CONTROL_COMMANDS:
+        # Stop commands are mechanical: no receipt/keeper/
+        # watchdog, and never a thinking placeholder.
+        return None
     message_id = payload.get("message_id")
     if not isinstance(message_id, int) or isinstance(message_id, bool) \
             or not message_id:
@@ -1157,6 +1445,9 @@ def main():
                               else {}):
         log_line(log_path,
                  "thinking_lines override applied from config")
+    log_line(log_path,
+             "bot language: %s" % bridge_common.current_language(
+                 runtime_dir))
     offset = load_offset(state_path)
     if offset is None:
         # A missing state file is fine on first run (start at 0 and
@@ -1196,6 +1487,20 @@ def main():
         daemon=True)
     hb_thread.start()
     log_line(log_path, f"poller started (pid {os.getpid()})")
+
+    def _register_commands():
+        # Keep the bot's command menu (setMyCommands) in sync
+        # with BOT_COMMANDS on every start, so new commands
+        # (e.g. /stop, /stopall) appear without a manual step.
+        # Best-effort: a failure never blocks polling.
+        try:
+            telegram.set_commands()
+            log_line(log_path, "bot command menu registered")
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            log_line(log_path,
+                     f"setMyCommands at startup failed: {exc}")
+
+    threading.Thread(target=_register_commands, daemon=True).start()
     backoff = 5
     cycles_since_maintenance = 0
     last_maintenance = time.time()
@@ -1346,6 +1651,52 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                      f"({len(owner_updates)} owner), offset -> {offset}")
             last_update_at = time.time()
             silence_drop_done = False
+            # Owner mechanical controls act at claim time,
+            # before any signalling: /stop and /stopall write
+            # the stop marker and cancel turns; /language shows
+            # or switches the bot language; /version reports the
+            # bridge version. Each confirms with its fixed reply.
+            for upd, payload in owner_payloads:
+                if payload.get("parsed_command") \
+                        not in bridge_common.CONTROL_COMMANDS \
+                        or payload.get("gate_class") != "control":
+                    continue
+                command = payload.get("parsed_command")
+                target_chat = payload.get("chat_id") or chat_id
+                if command in ("stop", "stopall"):
+                    stopped_keys = handle_stop_command(
+                        runtime_dir, inbox_path, handled_path,
+                        chat_id, payload,
+                        allow_groups=args.allow_groups,
+                        log_path=log_path)
+                    threading.Thread(
+                        target=_send_stop_notice,
+                        args=(target_chat,
+                              payload.get("message_id"), log_path),
+                        kwargs={"runtime_dir": runtime_dir,
+                                "stopped": stopped_keys},
+                        daemon=True).start()
+                elif command == "language":
+                    reply_text = handle_language_command(
+                        runtime_dir, handled_path, payload,
+                        log_path=log_path)
+                    threading.Thread(
+                        target=_send_control_reply,
+                        args=(target_chat,
+                              payload.get("message_id"), reply_text,
+                              log_path),
+                        kwargs={"fail_label": "language reply"},
+                        daemon=True).start()
+                elif command == "version":
+                    reply_text = handle_version_command(
+                        runtime_dir, handled_path, payload)
+                    threading.Thread(
+                        target=_send_control_reply,
+                        args=(target_chat,
+                              payload.get("message_id"), reply_text,
+                              log_path),
+                        kwargs={"fail_label": "version reply"},
+                        daemon=True).start()
             seen_id = read_seen(seen_path)
             seen_recent = read_seen_recent_ids(seen_path)
             for upd, payload in owner_payloads:

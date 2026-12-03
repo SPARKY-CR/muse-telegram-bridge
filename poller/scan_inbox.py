@@ -508,6 +508,16 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
     pending = _sanitize_pending(
         load_pending(pending_path), warnings, retry_after)
     locked, mode = _settings(pending_path, settings_path)
+    # Stop marker: turns the owner cancelled with /stop or
+    # /stopall are never (re-)woken. The poller also marks them
+    # handled, so this is a second, independent guard for the
+    # window between the marker write and the handled append.
+    _runtime_dir = os.path.dirname(os.path.abspath(pending_path))
+    # The active bot language, read fresh on every scan (a
+    # /language change is stamped onto the very next wake).
+    language = bridge_common.current_language(_runtime_dir)
+    stopped_keys = bridge_common.stopped_key_set(
+        bridge_common.load_stop_marker(_runtime_dir))
 
     # Confirm pending messages the agent has handled since the
     # last scan; drop them so they are never re-woken. A dropped
@@ -521,6 +531,13 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
             del pending[uid]
             continue
         if handled_key(chat_id, payload) in handled:
+            del pending[uid]
+        elif payload.get("gate_class") == "control":
+            # Mechanical control commands are the poller's, not
+            # the worker's: never (re-)woken, even if an older
+            # scan already put one in pending.
+            del pending[uid]
+        elif handled_key(chat_id, payload) in stopped_keys:
             del pending[uid]
         elif (entry.get("dropped")
                 and drop_key(chat_id, payload, uid) in handled):
@@ -606,6 +623,19 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         # worker needs no settings_get round trip.
         payload["locked"] = locked
         payload["mode"] = mode
+        payload["language"] = language
+        if payload.get("gate_class") == "control":
+            # Mechanical control commands (/stop, /stopall,
+            # /language, /version) are acted on by the poller at
+            # claim time. The scan skips them itself instead of
+            # relying on the poller having marked them handled
+            # first: in the window between the inbox append and
+            # that marking, a hook-driven scan would otherwise
+            # wake one as a normal worker turn.
+            if uid > max_seen:
+                max_seen = uid
+            remember(uid)
+            continue
         if seen_missing and uid <= seen:
             # Recovering from a lost marker: deliver only fresh
             # updates, but still advance past the old ones. The
@@ -635,6 +665,12 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         if handled_key(chat_id, payload) in handled:
             # Already answered before the marker was lost (the
             # v2->v3 upgrade case): never re-wake it (item B).
+            if uid > max_seen:
+                max_seen = uid
+            remember(uid)
+            continue
+        if handled_key(chat_id, payload) in stopped_keys:
+            # Cancelled by /stop or /stopall: never wake it.
             if uid > max_seen:
                 max_seen = uid
             remember(uid)
@@ -672,7 +708,12 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
             del pending[uid]
             continue
         hkey = handled_key(chat_id, payload)
-        if hkey in handled:
+        if hkey in handled or hkey in stopped_keys:
+            del pending[uid]
+            continue
+        if payload.get("gate_class") == "control":
+            # Control commands are never re-woken either (see
+            # the confirm pass above).
             del pending[uid]
             continue
         attempts = _pending_attempts(entry)

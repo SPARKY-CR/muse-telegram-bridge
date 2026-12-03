@@ -45,11 +45,17 @@ sys.path.insert(0, SCRIPT_DIR)
 import bridge_common  # noqa: E402
 import telegram  # noqa: E402
 
-HINT = os.environ.get(
-    "STUCK_HINT",
-    "This message is taking a while — I'm still working on it. "
-    "If there's an approval card waiting in the Muse app, "
-    "tap it so I can continue.")
+HINT = os.environ.get("STUCK_HINT")
+
+
+def hint_text(runtime_dir):
+    """The stuck hint: the STUCK_HINT env override when set,
+    else the active language's locale string (read when the
+    hint is about to be sent, so it follows /language)."""
+    if HINT:
+        return HINT
+    return bridge_common.get_string(
+        "stuck_hint", runtime_dir=runtime_dir)
 
 
 def main():
@@ -99,7 +105,7 @@ def main():
             try:
                 telegram.call("sendMessage", {
                     "chat_id": args.chat_id,
-                    "text": HINT,
+                    "text": hint_text(runtime_dir),
                     "reply_to_message_id": message_id,
                     "allow_sending_without_reply": True,
                 }, timeout=15)

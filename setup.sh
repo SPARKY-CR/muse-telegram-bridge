@@ -15,9 +15,33 @@ mkdir -p "$RUNTIME/downloads" "$RUNTIME/transcripts" "$RUNTIME/locks" \
 # Owner config (chat_id) is separate from the poll offset, so a
 # corrupt state file can never wipe the owner's id.
 if [ ! -f "$RUNTIME/config.json" ]; then
-  cp "$BRIDGE_DIR/config.example.json" "$RUNTIME/config.json"
-  echo "Created $RUNTIME/config.json — edit it and set your chat_id,"
-  echo "then run setup.sh again."
+  # Install-time language choice: the bot's fixed strings
+  # (thinking lines, notices, command menu) follow it, and it
+  # can be changed later at any moment with /language in
+  # Telegram. BRIDGE_LANGUAGE wins, then an interactive prompt,
+  # then the Persian default. An unknown code (no locale file)
+  # falls back to fa — Muse can add a new locale file under
+  # locales/ first (see README, "Adding a language").
+  LANG_CODE="${BRIDGE_LANGUAGE:-}"
+  if [ -z "$LANG_CODE" ] && [ -t 0 ]; then
+    printf "Bot language / زبان ربات (fa, en, ...) [fa]: "
+    read -r LANG_CODE || LANG_CODE=""
+  fi
+  LANG_CODE=$(PYTHONPATH="$BRIDGE_DIR/poller" python3 -c "
+import sys
+import bridge_common
+code = bridge_common.normalize_language(sys.argv[1] or 'fa')
+if not code or code not in bridge_common.available_languages():
+    code = 'fa'
+print(code)
+" "$LANG_CODE" 2>/dev/null || echo fa)
+  python3 -c "
+import json, sys
+with open(sys.argv[1], 'w') as f:
+    json.dump({'chat_id': 0, 'language': sys.argv[2]}, f)
+" "$RUNTIME/config.json" "$LANG_CODE"
+  echo "Created $RUNTIME/config.json (language: $LANG_CODE) — edit it"
+  echo "and set your chat_id, then run setup.sh again."
   exit 0
 fi
 

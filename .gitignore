@@ -1,5 +1,6 @@
 # Runtime state (never commit these)
 runtime/
+backups/
 whisper-venv/
 models/
 __pycache__/
