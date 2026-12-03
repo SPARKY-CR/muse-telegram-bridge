@@ -1092,11 +1092,14 @@ class TestUiStateLedgerSettings(unittest.TestCase):
 
     def test_settings_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(telegram.settings_get(d),
-                             {"mode": "short", "locked": False})
+            self.assertEqual(
+                telegram.settings_get(d),
+                {"mode": "short", "locked": False, "language": "fa"})
             updated = telegram.settings_set(
                 mode="study", locked=True, runtime_dir=d)
-            self.assertEqual(updated, {"mode": "study", "locked": True})
+            self.assertEqual(
+                updated,
+                {"mode": "study", "locked": True, "language": "fa"})
             self.assertEqual(telegram.settings_get(d), updated)
 
 
@@ -1678,7 +1681,8 @@ class TestFastLaneHelpers(TelegramTestCase):
         out = telegram.turn_begin("111111111:5")
         self.assertTrue(out["acked"])
         self.assertEqual(out["settings"],
-                         {"mode": "short", "locked": False})
+                         {"mode": "short", "locked": False,
+                          "language": "fa"})
         import bridge_common as bc
         acks = bc.load_acks(os.path.join(self.runtime,
                                          "handled.txt.ack"))

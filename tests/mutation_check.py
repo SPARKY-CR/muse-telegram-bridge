@@ -402,10 +402,24 @@ MUTATIONS = [
      '    pass  # os.environ["BRIDGE_DIR"] = runtime_dir',
      "test_poller.TestBridgeDirPin."
      "test_pin_overrides_a_conflicting_env"),
+    ("stop: locked mode never blocks the brake",
+     "poller/bridge_common.py",
+     '    if locked and gate not in ("read_only", "control") \\\n'
+     '            and command != "unlock":',
+     '    if locked and gate != "read_only" \\\n'
+     '            and command != "unlock":',
+     "test_stop.TestStopGate.test_locked_mode_never_blocks_stop"),
+    ("stop: reply suppresses a stopped turn's answer",
+     "bin/telegram.py",
+     "    if _key_stopped(key):",
+     "    if False:  # mutation: stop check removed",
+     "test_stop.TestDeliveryHonoursStop."
+     "test_reply_suppressed_notice_only"),
     ("reply honesty: ok follows delivery, not the attempt",
      "bin/telegram.py",
      '            result = {"ok": bool(outcome.get("sent")\n'
-     '                                 or outcome.get("fallback")),\n'
+     '                                 or outcome.get("fallback")\n'
+     '                                 or outcome.get("notice_sent")),\n'
      '                      "result": outcome}',
      '            result = {"ok": True,\n'
      '                      "result": outcome}',
@@ -424,6 +438,62 @@ MUTATIONS = [
      '    outcome["handled"] = True',
      "test_telegram.TestFastLaneHelpers."
      "test_reply_marks_handled_when_every_send_fails"),
+    ("i18n: the requested language is applied last",
+     "poller/bridge_common.py",
+     '    chain = [item for item in reversed(FALLBACK_LANGUAGES)\n'
+     '             if item not in requested] + requested',
+     '    chain = [item for item in reversed(FALLBACK_LANGUAGES)\n'
+     '             if item not in requested]',
+     "test_i18n.TestLocaleFiles."
+     "test_fa_and_en_available_and_complete"),
+    ("i18n: settings language wins over the config language",
+     "poller/bridge_common.py",
+     '    for name in ("settings.json", "config.json"):',
+     '    for name in ("config.json", "settings.json"):',
+     "test_i18n.TestCurrentLanguage."
+     "test_precedence_settings_over_config_over_default"),
+    ("update: fast-forward only, never a merge",
+     "update.sh",
+     'if ! git pull --ff-only origin "$BRANCH"; then',
+     'if ! git merge -q origin/"$BRANCH"; then',
+     "test_update.TestUpdateRefusals.test_diverged_history_refused"),
+    ("update: failed tests roll the checkout back",
+     "update.sh",
+     '      if git reset --hard "$OLD_HEAD"; then',
+     '      if true; then  # mutation: rollback skipped',
+     "test_update.TestUpdateRollback."
+     "test_failed_tests_roll_back_to_old_head"),
+    ("update: a stale pid is never killed on faith",
+     "update.sh",
+     '| grep -q "poller.py"',
+     '| grep -q "poller.py\\|sleep"',
+     "test_update.TestUpdateRestart."
+     "test_stale_pid_is_never_killed"),
+    ("stop: /stop falls back to the inbox when no placeholder yet",
+     "poller/poller.py",
+     "            if queued:\n"
+     "                stopped = [max(\n"
+     "                    queued, key=lambda k: _key_message_id(k) or 0)]",
+     "            if False:  # mutation: no inbox fallback\n"
+     "                stopped = [max(\n"
+     "                    queued, key=lambda k: _key_message_id(k) or 0)]",
+     "test_stop.TestHandleStop."
+     "test_stop_placeholder_race_cancels_the_turn"),
+    ("scan: control commands are never woken",
+     "poller/scan_inbox.py",
+     '        if payload.get("gate_class") == "control":\n'
+     "            # Mechanical control commands (/stop, /stopall,",
+     '        if False:  # mutation: scan wakes control commands\n'
+     "            # Mechanical control commands (/stop, /stopall,",
+     "test_stop.TestScanHonoursStop."
+     "test_control_command_never_woken_by_scan"),
+    ("stop: send_text honours the stop marker",
+     "bin/telegram.py",
+     "    if reply_to is not None and not skip_stop_check \\\n"
+     "            and _key_stopped(f\"{chat_id}:{reply_to}\"):",
+     "    if False:  # mutation: send_text stop guard removed",
+     "test_stop.TestDeliveryHonoursStop."
+     "test_send_text_suppressed_for_stopped_reply_to"),
 ]
 
 
