@@ -29,6 +29,8 @@ It goes beyond text with photos, files, voice messages, rich formatted replies (
 | **Stuck watchdog** | If a reply stalls (e.g. an approval card waits in the Muse app), the bot tells you. |
 | **Self-healing poller** | Lightweight long-polling process (zero agent turns while idle), with a heartbeat, single-instance lock, and automatic restart. |
 | **Private by design** | Only your chat id is answered; strangers are ignored. The token stays in Muse's Secure Vault. |
+| **Your language** | The bot's fixed strings (thinking lines, notices, menus) come from locale files — Persian and English ship complete; pick one at install, switch any time with `/language`, or add your own locale file. |
+| **One-command updates** | `bash update.sh` backs up your runtime, fast-forwards, tests, and restarts — and refuses loudly instead of breaking anything when it can't. |
 
 ## One-prompt setup (give this to Muse)
 
@@ -102,8 +104,9 @@ file can never wipe the owner's id.
 
 Optional keys in the same file:
 
-- `"thinking_lines"`: the thinking-draft status lines (see *Language* below), as `[after_seconds, text]` pairs.
-Worker settings (`locked`, `mode`) are **not** in this file — they live in `runtime/settings.json` and are managed only with `/lock` and `/mode`.
+- `"language"`: the bot's fixed-string language code (see *Language* below). `setup.sh` asks for it when it first creates the config (`BRIDGE_LANGUAGE` overrides the prompt); default `fa`.
+- `"thinking_lines"`: a per-bot override of the thinking-draft status lines, as `[after_seconds, text]` pairs. Wins over the locale's lines.
+Worker settings (`locked`, `mode`) are **not** in this file — they live in `runtime/settings.json` and are managed only with `/lock` and `/mode`. The one exception is the language chosen later with `/language`, which is also stored there and wins over the config value.
 
 ### 5. Start the poller
 
@@ -137,18 +140,25 @@ whisper-venv/bin/hf download Systran/faster-whisper-small \
 
 The worker prompt already points at these paths. Voice *replies* use a local Piper TTS install (private, offline): `telegram.py voice_reply <chat_id> - --lang fa|en` synthesizes speech with the configured Piper voices (the shipped defaults are the Persian `fa_IR-magnoliasis-medium` and the English `en_US-lessac-medium`), converts it to OGG Opus with ffmpeg, and sends it as a voice note. Piper is found via `PIPER_PYTHON` (default `~/workspace/piper-venv/bin/python`) and `PIPER_VOICES_DIR` (default `~/workspace/models/piper`); `FFMPEG_BIN` overrides the ffmpeg binary. Voice replies are capped at 1000 characters and 10 MB; without Piper installed, replies fall back to text.
 
-## Language
+## Updating
 
-The project is **Persian-first**: the shipped thinking-draft status lines are Persian («پیامت رو خوندم، دارم روش کار می‌کنم» — "got your message, working on it"), and the worker prompt's rich templates use them as the example defaults. To use your own language, set `"thinking_lines"` in `runtime/config.json`:
+One command updates the bridge:
 
-```json
-{"chat_id": 0,
- "thinking_lines": [[0, "Got it, working on it"],
-                    [10, "Preparing your answer"],
-                    [30, "Still on it, one moment"]]}
+```bash
+bash update.sh
 ```
 
-and adjust the status-line wording in your copy of `docs/worker-prompt.md` to match. Everything else (commands, menus, replies) follows the language you talk to Muse in.
+It backs up the whole `runtime/` directory (config, settings — including your language — state and inbox) to `backups/update-<timestamp>/`, fast-forwards the checkout with `git pull --ff-only`, runs the test suite, restarts the poller, and reports the version you were on and the one you are on now. If a fast-forward is impossible (diverged history, uncommitted changes to tracked files, no network) it stops with a clear message and changes nothing; if the tests fail on the new code, the checkout is automatically rolled back to the pre-update commit (parts of the bridge execute straight from the checkout, so just skipping the restart would leave the new code live). Flags: `--skip-tests`, `--no-restart`. Your runtime data is never part of the pull — code and runtime are separate, and the backup covers accidents. Check the version you are running at any time with `/version` in Telegram or `python3 bin/telegram.py bridge_status`.
+
+## Language
+
+Every fixed string the bot itself sends — the thinking-draft status lines, the stop notice, the command-menu descriptions, the inline-menu button labels, the stuck-message hint, and the `/language` / `/version` replies — lives in a locale file, `locales/<code>.json`. The project ships complete Persian (`fa`, the default; the project is Persian-first) and English (`en`) locales.
+
+- **At install time**, `setup.sh` asks which language the bot should speak and writes it as `"language"` in `runtime/config.json` (set `BRIDGE_LANGUAGE` to skip the prompt). When you install through Muse, just tell Muse the language — it passes it the same way.
+- **After install**, send `/language` to see the current language and the available ones, or `/language en` to switch. The choice is stored in `runtime/settings.json`, takes effect immediately (the very next thinking draft, notice and menu), and is never blocked by locked mode.
+- **Fallbacks:** a key a locale omits falls back to English, then to Persian, so a partial locale still works.
+- **Adding a language:** copy `locales/en.json` to `locales/<code>.json`, translate the values (keep the keys and the `{placeholders}`), and put the file in `locales/`. No code changes are needed — the new language is available to `/language` and to the installer at once. When installing through Muse, ask Muse to create the locale file for your language from `en.json` during setup.
+- A per-bot `"thinking_lines"` override in `config.json` still wins over the locale's thinking lines, and the worker's own replies always follow the language you talk to Muse in.
 
 ## Commands
 
@@ -176,6 +186,15 @@ Settings commands (typed text only):
 | `/lock` | Pause writes: read-only commands keep working, writes and quiz starts are refused. |
 | `/unlock` | Resume writes. |
 | `/mode <short\|deep\|study\|code>` | Change reply verbosity / tool depth. Never changes safety gates. |
+
+Mechanical controls — handled by the poller itself, never blocked by locked mode:
+
+| Command | What it does |
+|---|---|
+| `/stop` | Cancel the work currently in progress (its answer is replaced by the stop notice). |
+| `/stopall` | Cancel everything in progress and queued. |
+| `/language [code]` | Show the bot's fixed-string language, or switch it (see *Language*). |
+| `/version` | Report the bridge version you are running. |
 
 Write commands — always previewed first, executed only after your confirm tap:
 
@@ -228,8 +247,11 @@ poller/stuck_watchdog.py   Hints in chat if a reply stalls
 poller/hook-script.sh      Muse hook: wakes the agent, supervises the poller
 docs/worker-prompt.md      Instruction template for the Muse worker agent
 docs/connector-setup.md    How the custom.telegram connection is registered
-config.example.json        Example config.json (chat_id)
+config.example.json        Example config.json (chat_id, language)
+locales/                   Fixed bot strings per language (fa.json, en.json, ...)
+VERSION                    The bridge version (reported by /version and update.sh)
 setup.sh                   Creates runtime dir and starts the poller
+update.sh                  One-command update: backup, fast-forward, test, restart
 tests/                     Unit and integration tests (python3 tests/run_tests.py)
 CHANGELOG.md               Release notes
 SECURITY.md                Security policy and reporting
