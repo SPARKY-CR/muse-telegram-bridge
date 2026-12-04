@@ -172,19 +172,19 @@ class TestApprovalsGate(unittest.TestCase):
                 bridge_common.normalize_command_name(raw),
                 expected, repr(raw))
 
-def _telegram_http_error(description):
+def _telegram_http_error(description, code=400, msg="Bad Request"):
     """A real Telegram-shaped HTTPError: str() is only
     'HTTP Error 400: Bad Request' — the description lives in
     the body, exactly as in production (round-4 review
     item 1: a RuntimeError carrying the phrase in its
     message does NOT reproduce this)."""
     body = json.dumps({
-        "ok": False, "error_code": 400,
-        "description": "Bad Request: " + description,
+        "ok": False, "error_code": code,
+        "description": msg + ": " + description,
     }).encode()
     return urllib.error.HTTPError(
         "https://api.telegram.org/botX/editMessageText",
-        400, "Bad Request", {}, io.BytesIO(body))
+        code, msg, {}, io.BytesIO(body))
 
 
 class TestMirrorState(unittest.TestCase):
@@ -428,9 +428,9 @@ class TestMirrorFlow(unittest.TestCase):
             text = telegram.format_approval_pending(
                 "ارسال ایمیل", "example.com", "10:24", runtime_dir=d)
             self.assertIn("⏳ یه تأیید منتظر تصمیمه", text)
-            self.assertIn("کار: ارسال ایمیل", text)
-            self.assertIn("مقصد: example.com", text)
-            self.assertIn("زمان درخواست: 10:24", text)
+            self.assertIn("<b>کار:</b> ارسال ایمیل", text)
+            self.assertIn("<b>مقصد:</b> example.com", text)
+            self.assertIn("<b>زمان درخواست:</b> 10:24", text)
             # The fixed honest notice (design 3-2), verbatim
             # from the locale.
             notice = bridge_common.get_string(
@@ -458,7 +458,7 @@ class TestMirrorFlow(unittest.TestCase):
             # The newline becomes a space, not a glue: the
             # words stay separate (this is what the
             # whitespace-collapse mutation removes).
-            self.assertIn("کار: send email Status: allowed",
+            self.assertIn("<b>کار:</b> send email Status: allowed",
                           result)
             self.assertNotIn("\x00", result)
             self.assertNotIn("\x07", result)
@@ -477,7 +477,7 @@ class TestMirrorFlow(unittest.TestCase):
                 "باز کردن سایت", None, None, runtime_dir=d)
             self.assertNotIn("مقصد:", text)
             self.assertNotIn("زمان درخواست:", text)
-            self.assertIn("کار: باز کردن سایت", text)
+            self.assertIn("<b>کار:</b> باز کردن سایت", text)
 
     def test_format_resolved_lines(self):
         with tempfile.TemporaryDirectory() as d:
@@ -490,10 +490,83 @@ class TestMirrorFlow(unittest.TestCase):
                 text = telegram.format_approval_resolved(
                     item, status, time_text="10:30", runtime_dir=d)
                 self.assertIn(marker, text)
-                self.assertIn("مقصد: example.com", text)
+                self.assertIn("<b>مقصد:</b> example.com", text)
             with self.assertRaises(ValueError):
                 telegram.format_approval_resolved(
                     item, "pending", runtime_dir=d)
+
+    def test_format_pending_is_html_and_escapes_values(self):
+        # Rich text everywhere: the mirror text is Telegram
+        # HTML — bold title and labels — and a free-form value
+        # can never inject markup of its own.
+        with tempfile.TemporaryDirectory() as d:
+            text = telegram.format_approval_pending(
+                'run <b>rm</b> & "x"', "a<b>.com", "10:24",
+                runtime_dir=d)
+            self.assertTrue(text.startswith("<b>⏳"))
+            self.assertIn("<b>کار:</b>", text)
+            self.assertIn("&lt;b&gt;rm&lt;/b&gt; &amp;", text)
+            self.assertNotIn("<b>rm</b>", text)
+            self.assertIn("<b>مقصد:</b> a&lt;b&gt;.com", text)
+
+    def test_format_resolved_is_html_and_escapes_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            item = {"kind": "send <i>mail</i>", "target": "x&y"}
+            text = telegram.format_approval_resolved(
+                item, "allowed", time_text="10:30", runtime_dir=d)
+            self.assertTrue(text.startswith("<b>✅"))
+            self.assertIn("send &lt;i&gt;mail&lt;/i&gt;", text)
+            self.assertIn("<b>مقصد:</b> x&amp;y", text)
+
+    def test_notify_default_send_is_html(self):
+        # With no injected send_fn, the mirror sends through
+        # send_text with parse_mode=HTML.
+        with tempfile.TemporaryDirectory() as d:
+            _owner_runtime(d)
+            calls = []
+
+            def fake_send(chat_id, text, **kwargs):
+                calls.append((chat_id, text, kwargs))
+                return [{"ok": True,
+                         "result": {"message_id": 555}}]
+
+            with mock.patch.object(telegram, "send_text",
+                                   fake_send):
+                result = telegram.mirror_notify(
+                    "appr-1", kind_label="send email",
+                    target="example.com", time_text="10:00",
+                    runtime_dir=d, now=1000.0)
+            self.assertTrue(result["sent"])
+            self.assertTrue(result["mapped"])
+            self.assertEqual(calls[0][2].get("parse_mode"),
+                             "HTML")
+            self.assertIn("<b>", calls[0][1])
+
+    def test_resolve_default_edit_is_html(self):
+        # With no injected edit_fn, the mirror edits through
+        # edit_text with parse_mode=HTML.
+        with tempfile.TemporaryDirectory() as d:
+            _owner_runtime(d)
+            telegram.mirror_notify(
+                "appr-1", kind_label="send email",
+                target="example.com", time_text="10:00",
+                runtime_dir=d, now=1000.0,
+                send_fn=self._send_ok([]))
+            edits = []
+
+            def fake_edit(chat_id, message_id, text, **kwargs):
+                edits.append((chat_id, message_id, text, kwargs))
+                return {"ok": True}
+
+            with mock.patch.object(telegram, "edit_text",
+                                   fake_edit):
+                result = telegram.mirror_resolve(
+                    "appr-1", "allowed", time_text="10:30",
+                    runtime_dir=d, now=2000.0)
+            self.assertTrue(result["updated"])
+            self.assertEqual(edits[0][3].get("parse_mode"),
+                             "HTML")
+            self.assertIn("<b>", edits[0][2])
 
     def test_notify_sends_once_and_records(self):
         with tempfile.TemporaryDirectory() as d:
@@ -964,7 +1037,8 @@ class TestMirrorFlow(unittest.TestCase):
                                "--runtime-dir", d])
             result = json.loads(out.getvalue())["result"]["text"]
             self.assertNotIn("\nStatus: allowed", result)
-            self.assertIn("کار: send email Status: allowed", result)
+            self.assertIn("<b>کار:</b> send email Status: allowed",
+                          result)
 
     def test_cli_mirror_sweep(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1070,6 +1144,85 @@ class TestMirrorFlow(unittest.TestCase):
                 bridge_common.mirror_get(d, "appr-1")["status"],
                 "allowed")
 
+    def test_resolve_edit_failed_error_carries_http_error_body(
+            self):
+        # Round-5 review item 2: the N4 edit_failed result
+        # used to return bare str(exc) — 'HTTP Error 400:
+        # Bad Request' — dropping the body description the
+        # flagged path's reconcile_error carries. The error
+        # text is built once, classified on, and returned
+        # whole.
+        with tempfile.TemporaryDirectory() as d:
+            _owner_runtime(d)
+            telegram.mirror_notify(
+                "appr-1", kind_label="send email",
+                target="example.com", runtime_dir=d, now=1000.0,
+                send_fn=self._send_ok([]))
+
+            def other(chat_id, message_id, text):
+                raise _telegram_http_error("chat not found")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2000.0, edit_fn=other)
+            self.assertFalse(result["updated"])
+            self.assertEqual(result["reason"], "edit_failed")
+            self.assertIn("chat not found", result["error"])
+            self.assertEqual(
+                bridge_common.mirror_get(d, "appr-1")["status"],
+                "pending")
+
+    def test_resolve_502_http_error_body_is_not_gone(self):
+        # Round-5 review item 3: only a 400 carries
+        # Telegram's edit descriptions. A 502 page from a
+        # proxy in between can contain the 'gone' phrase by
+        # accident; it must classify as transient, never as
+        # a deleted message.
+        with tempfile.TemporaryDirectory() as d:
+            _owner_runtime(d)
+            telegram.mirror_notify(
+                "appr-1", kind_label="send email",
+                target="example.com", runtime_dir=d, now=1000.0,
+                send_fn=self._send_ok([]))
+
+            def proxy_error(chat_id, message_id, text):
+                raise _telegram_http_error(
+                    "message to edit not found",
+                    code=502, msg="Bad Gateway")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2000.0, edit_fn=proxy_error)
+            self.assertFalse(result["updated"])
+            self.assertEqual(result["reason"], "edit_failed")
+            self.assertEqual(
+                bridge_common.mirror_get(d, "appr-1")["status"],
+                "pending")
+
+    def test_classifier_ignores_non_400_http_error(self):
+        # The 400 guard also holds for an exception handed
+        # to the classifier directly, not only for text the
+        # reconcile helper extracted (round-5 review item 3).
+        err = _telegram_http_error(
+            "message to edit not found",
+            code=502, msg="Bad Gateway")
+        self.assertFalse(
+            telegram._mirror_edit_error_is_gone(err))
+        err400 = _telegram_http_error(
+            "message to edit not found")
+        self.assertTrue(
+            telegram._mirror_edit_error_is_gone(err400))
+
+    def test_error_text_caps_long_body(self):
+        # The text kept for classification and for the
+        # reconcile_error / edit_failed results is capped:
+        # an unbounded error page must not ride into the
+        # results (round-5 review item 3).
+        err = _telegram_http_error("x" * 5000)
+        text = telegram._mirror_edit_error_text(err)
+        self.assertLessEqual(
+            len(text), telegram._MIRROR_ERROR_TEXT_LIMIT)
+
     def test_resolve_transient_edit_failures_resolve_after_limit(self):
         # N4: a transient edit error is retried, but after
         # MIRROR_MAX_EDIT_FAILURES attempts spanning the
@@ -1163,7 +1316,7 @@ class TestMirrorFlow(unittest.TestCase):
                                "--time-text", "10:00",
                                "--runtime-dir", d])
             text = json.loads(out.getvalue())["result"]["text"]
-            self.assertIn("مقصد: example.com", text)
+            self.assertIn("<b>مقصد:</b> example.com", text)
 
 
 class TestGateHardening(unittest.TestCase):

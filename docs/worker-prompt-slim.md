@@ -42,7 +42,9 @@ bridge directory.
 
 …the message(s) need ANY of: a tool or lookup, memory or files, the web,
 a calculation you cannot do inline, sending a file/photo/voice reply, a
-persistent write or a settings change, a command flow, or more than a
+persistent write or a settings change, a command flow, relaying or
+forwarding a report or notification authored elsewhere (the main chat,
+a scheduled job, another session), or more than a
 short chat answer (long structured reports, study material, code work).
 Escalate BEFORE acting: read `docs/worker-prompt.md` in full, then
 continue on the full path. The `turn_begin` acks already count; close the

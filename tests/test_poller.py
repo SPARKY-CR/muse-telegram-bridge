@@ -870,5 +870,27 @@ class TestThinkingLinesConfig(unittest.TestCase):
             self.assertEqual(poller.THINKING_LINES, self._saved)
 
 
+class TestControlReply(unittest.TestCase):
+    """The poller's mechanical replies (/stop, /stopall,
+    /language, /version) go out with HTML parse mode, like
+    every other bot message — never plain text."""
+
+    def test_control_reply_is_html(self):
+        calls = []
+
+        def fake_call(method, params=None, timeout=30, **kw):
+            calls.append((method, params))
+            return {"ok": True, "result": True}
+
+        with mock.patch.object(poller.telegram, "call",
+                               fake_call):
+            sent = poller._send_control_reply(
+                OWNER, 42, "⏹ متوقف شد", None)
+        self.assertTrue(sent)
+        self.assertEqual(calls[0][0], "sendMessage")
+        self.assertEqual(calls[0][1].get("parse_mode"), "HTML")
+        self.assertEqual(calls[0][1]["reply_to_message_id"], 42)
+
+
 if __name__ == "__main__":
     unittest.main()

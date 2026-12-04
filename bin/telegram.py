@@ -3443,12 +3443,40 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
 # fields; credentials, codes, and content have no parameter
 # to travel in.
 
+_FIELD_SENTINEL = "\x00field\x00"
+
+
+def _approval_field_line(template_key, fmt_key, value, language,
+                         runtime):
+    """One mirror field line as Telegram HTML: the locale
+    label in bold, the free-form value escaped. The label is
+    whatever the locale template puts before the placeholder
+    (the sentinel finds it without hard-coding either
+    language's wording). A template without the placeholder
+    (a locale gap) falls back to the escaped composed line,
+    so a gap degrades the formatting, never the send."""
+    template = bridge_common.get_string(
+        template_key, language=language, runtime_dir=runtime,
+        **{fmt_key: _FIELD_SENTINEL})
+    if _FIELD_SENTINEL not in template:
+        return html.escape(template)
+    label, _, rest = template.partition(_FIELD_SENTINEL)
+    line = "<b>%s</b> %s" % (html.escape(label.strip()),
+                             html.escape(value))
+    if rest:
+        line += html.escape(rest)
+    return line
+
+
 def format_approval_pending(kind_label=None, target=None,
                             time_text=None, language=None,
                             runtime_dir=None):
-    """The notification text for one pending approval: title,
-    the minimal fields that exist (a missing field is omitted,
-    never guessed), the pending status line, and the fixed
+    """The notification text for one pending approval, as
+    Telegram HTML (send it with parse_mode HTML or embed it
+    in a rich message — as plain text the tags would show):
+    the bold title, the minimal fields that exist (a missing
+    field is omitted, never guessed) with bold labels and
+    escaped values, the pending status line, and the fixed
     honest notice (design 3-2) — always present, never
     shortened. The free-form fields are sanitized (N3):
     one collapsed line each, length-capped, so a newline or
@@ -3461,39 +3489,40 @@ def format_approval_pending(kind_label=None, target=None,
         target, bridge_common.MIRROR_FIELD_LIMITS["target"])
     time_text = bridge_common.sanitize_mirror_field(
         time_text, bridge_common.MIRROR_FIELD_LIMITS["time"])
-    lines = [bridge_common.get_string(
+    lines = ["<b>%s</b>" % html.escape(bridge_common.get_string(
         "approvals_pending_title", language=language,
-        runtime_dir=runtime)]
+        runtime_dir=runtime))]
     if kind_label:
-        lines.append(bridge_common.get_string(
-            "approvals_field_kind", language=language,
-            runtime_dir=runtime, kind=kind_label))
+        lines.append(_approval_field_line(
+            "approvals_field_kind", "kind", kind_label,
+            language, runtime))
     if target:
-        lines.append(bridge_common.get_string(
-            "approvals_field_target", language=language,
-            runtime_dir=runtime, target=target))
+        lines.append(_approval_field_line(
+            "approvals_field_target", "target", target,
+            language, runtime))
     if time_text:
-        lines.append(bridge_common.get_string(
-            "approvals_field_time", language=language,
-            runtime_dir=runtime, time=time_text))
-    lines.append(bridge_common.get_string(
+        lines.append(_approval_field_line(
+            "approvals_field_time", "time", time_text,
+            language, runtime))
+    lines.append(html.escape(bridge_common.get_string(
         "approvals_status_pending", language=language,
-        runtime_dir=runtime))
-    lines.append(bridge_common.get_string(
+        runtime_dir=runtime)))
+    lines.append(html.escape(bridge_common.get_string(
         "approvals_notice", language=language,
-        runtime_dir=runtime))
+        runtime_dir=runtime)))
     return "\n".join(lines)
 
 
 def format_approval_resolved(item, status, time_text=None,
                              language=None, runtime_dir=None):
-    """The edit text for a resolved mirror message: the
-    resolution line for the status, the same minimal fields
-    the pending message carried, and the decision time. An
-    outcome the history did not establish is rendered with the
-    'unknown' line — never upgraded to a guessed decision.
-    The fields are sanitized exactly like the pending text
-    (N3)."""
+    """The edit text for a resolved mirror message, as
+    Telegram HTML (matching format_approval_pending): the
+    bold resolution line for the status, the same minimal
+    fields the pending message carried, and the decision
+    time. An outcome the history did not establish is
+    rendered with the 'unknown' line — never upgraded to a
+    guessed decision. The fields are sanitized exactly like
+    the pending text (N3) and escaped on the way in."""
     runtime = runtime_dir or _bridge_runtime_dir()
     if status not in bridge_common.MIRROR_STATUSES \
             or status == "pending":
@@ -3510,21 +3539,21 @@ def format_approval_resolved(item, status, time_text=None,
             bridge_common.MIRROR_FIELD_LIMITS["target"])
     time_text = bridge_common.sanitize_mirror_field(
         time_text, bridge_common.MIRROR_FIELD_LIMITS["time"])
-    lines = [bridge_common.get_string(
+    lines = ["<b>%s</b>" % html.escape(bridge_common.get_string(
         "approvals_resolved_%s" % status, language=language,
-        runtime_dir=runtime)]
+        runtime_dir=runtime))]
     if kind:
-        lines.append(bridge_common.get_string(
-            "approvals_field_kind", language=language,
-            runtime_dir=runtime, kind=kind))
+        lines.append(_approval_field_line(
+            "approvals_field_kind", "kind", kind,
+            language, runtime))
     if target:
-        lines.append(bridge_common.get_string(
-            "approvals_field_target", language=language,
-            runtime_dir=runtime, target=target))
+        lines.append(_approval_field_line(
+            "approvals_field_target", "target", target,
+            language, runtime))
     if time_text:
-        lines.append(bridge_common.get_string(
-            "approvals_decision_time", language=language,
-            runtime_dir=runtime, time=time_text))
+        lines.append(_approval_field_line(
+            "approvals_decision_time", "time", time_text,
+            language, runtime))
     return "\n".join(lines)
 
 
@@ -3542,23 +3571,38 @@ def _mirror_send_result_id(results):
     return None
 
 
+# Cap on the mirror error text kept for classification and
+# for the reconcile_error / edit_failed results: a few
+# hundred characters always cover Telegram's description,
+# and an unbounded proxy error page must not ride into the
+# results (round-5 review item 3).
+_MIRROR_ERROR_TEXT_LIMIT = 500
+
+
 def _mirror_edit_error_text(exc):
     """Text to classify an edit error by: str(exc) plus, for
-    an HTTPError, the response body. A real Telegram edit
+    a 400 HTTPError, the response body. A real Telegram edit
     failure raises HTTPError whose str() is only 'HTTP Error
     400: Bad Request' — the description ('Bad Request:
     message to edit not found') lives in the body (round-4
     review item 1: the classifier never matched a real
     Telegram error, so reconcile_abandoned never fired in
-    production). The body is a stream, but nothing after
-    this point needs it again — the callers only keep the
-    text."""
+    production). Only a 400 body is appended: Telegram's
+    edit descriptions ride on a 400, while any other status
+    (a proxy's 502 page, say) can contain the same words by
+    accident and must not steer the classifier (round-5
+    review item 3) — which is also why the guard lives
+    here: both production paths classify on this extracted
+    text, not on the exception. The body is a stream, but
+    nothing after this point needs it again — the callers
+    only keep the text, capped at _MIRROR_ERROR_TEXT_LIMIT."""
     text = str(exc)
-    if isinstance(exc, urllib.error.HTTPError):
+    if isinstance(exc, urllib.error.HTTPError) \
+            and exc.code == 400:
         body = _http_error_body(exc)
         if body:
             text = text + " " + body
-    return text
+    return text[:_MIRROR_ERROR_TEXT_LIMIT]
 
 
 def _mirror_edit_error_is_gone(exc):
@@ -3568,15 +3612,33 @@ def _mirror_edit_error_is_gone(exc):
     edited' (too old to edit). Any other error is transient
     and retried by the next cycle. `exc` may be an exception
     or the error text already extracted from one — the
-    reconcile helper returns text, not the exception, so the
-    classifier must accept both."""
-    if isinstance(exc, str):
-        text = exc
-    else:
-        text = _mirror_edit_error_text(exc)
-    text = text.lower()
+    reconcile helper returns text, not the exception, and
+    _mirror_edit_error_text passes a string through
+    unchanged, so both forms classify the same way. An
+    HTTPError only counts on a 400: that is the status
+    carrying Telegram's edit descriptions (round-5 review
+    item 3)."""
+    if isinstance(exc, urllib.error.HTTPError) \
+            and exc.code != 400:
+        return False
+    text = _mirror_edit_error_text(exc).lower()
     return "message to edit not found" in text \
         or "message can't be edited" in text
+
+
+def _mirror_send(chat_id, text):
+    """The mirror's own send: always HTML (the format_*
+    builders return HTML), through send_text so the HTML is
+    sanitized first and a parse failure still falls back to
+    stripped plain text instead of losing the notification."""
+    return send_text(chat_id, text, parse_mode="HTML")
+
+
+def _mirror_edit(chat_id, message_id, text):
+    """The mirror's own edit: always HTML, matching
+    _mirror_send, so a resolved message renders exactly like
+    the pending one it replaces."""
+    return edit_text(chat_id, message_id, text, parse_mode="HTML")
 
 
 def mirror_notify(approval_id, kind_label=None, target=None,
@@ -3629,7 +3691,7 @@ def mirror_notify(approval_id, kind_label=None, target=None,
     text = format_approval_pending(
         kind_label, target, time_text, runtime_dir=runtime)
     try:
-        results = (send_fn or send_text)(chat, text)
+        results = (send_fn or _mirror_send)(chat, text)
     except Exception as exc:  # send failed: release the claim
         bridge_common.mirror_discard(runtime, approval_id)
         return {"sent": False, "reason": "send_failed",
@@ -3672,7 +3734,7 @@ def _mirror_reconcile_to_stored(runtime, approval_id, edit_fn):
             or item.get("message_id") is None:
         return False, None
     try:
-        (edit_fn or edit_text)(
+        (edit_fn or _mirror_edit)(
             item.get("chat_id"), item.get("message_id"),
             format_approval_resolved(
                 item, item["status"],
@@ -3758,13 +3820,22 @@ def mirror_resolve(approval_id, status, time_text=None,
         text = format_approval_resolved(
             item, status, time_text, runtime_dir=runtime)
         try:
-            (edit_fn or edit_text)(
+            (edit_fn or _mirror_edit)(
                 item.get("chat_id"), message_id, text)
             edited = True
         except Exception as exc:
             failures = bridge_common.mirror_note_edit_failed(
                 runtime, approval_id, now=now)
-            gone = _mirror_edit_error_is_gone(exc)
+            # Build the error text once and classify on that
+            # same string: _mirror_edit_error_text reads the
+            # HTTPError body, which is a stream — asking again
+            # would find it drained. The edit_failed result
+            # below returns this text, so it carries the body
+            # description exactly like the flagged path's
+            # reconcile_error (round-5 review item 2: it used
+            # to return bare str(exc) and drop the body).
+            error_text = _mirror_edit_error_text(exc)
+            gone = _mirror_edit_error_is_gone(error_text)
             # A concurrent winner may have resolved the item
             # while this edit was in flight: re-read before
             # concluding the edit failed, or this call would
@@ -3818,7 +3889,7 @@ def mirror_resolve(approval_id, status, time_text=None,
                             "message_gone": gone,
                             "edit_failures": failures}
             return {"updated": False, "reason": "edit_failed",
-                    "approval_id": approval_id, "error": str(exc),
+                    "approval_id": approval_id, "error": error_text,
                     "edited": False, "edit_failures": failures}
     updated = bridge_common.mirror_mark_resolved(
         runtime, approval_id, status, time_text=time_text, now=now)
@@ -4179,7 +4250,7 @@ def _send_stop_notice(chat_id, reply_to=None, key=None):
             return False
     try:
         send_text(chat_id, stop_notice(), reply_to=reply_to,
-                  skip_stop_check=True)
+                  parse_mode="HTML", skip_stop_check=True)
     except Exception:  # noqa: BLE001 - notice is best-effort
         if claimed and claim_taken:
             try:

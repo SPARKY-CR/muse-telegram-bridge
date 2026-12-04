@@ -825,7 +825,7 @@ MUTATIONS = [
      "test_core_rule_anchors_present"),
     ("approvals suggestion 3: the needs_reconcile retry is in the prompt",
      "docs/worker-prompt.md",
-     "A resolved item flagged `needs_reconcile: true` in `mirror_list` still shows the wrong text: re-run `mirror_resolve` with its stored status to retry the edit; the helper clears the flag once the message matches, or gives up with `reconcile_abandoned: true` when the message is gone for good — either way the flag is gone, and only `mirror_list` shows whether the message was fixed or abandoned. A message that still exists but is too old to edit keeps its stale 'pending' text after giving up; the real outcome lives in `mirror_list` only.",
+     "A resolved item flagged `needs_reconcile: true` in `mirror_list` still shows the wrong text: re-run `mirror_resolve` with its stored status to retry the edit; the helper clears the flag once the message matches, or gives up with `reconcile_abandoned: true` when the message is gone for good — either way the flag is gone. Nothing stored afterwards tells the two apart: `mirror_list` shows only the stored decision status, and the one-time `reconcile_abandoned: true` in that `mirror_resolve` call's own result — the only sign the message was given up on — is not stored anywhere. A message that still exists but is too old to edit keeps its stale 'pending' text after giving up; the real outcome lives in `mirror_list` only.",
      "",
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
@@ -1035,15 +1035,46 @@ MUTATIONS = [
     ("approvals: gone classifier reads the HTTPError body",
      "bin/telegram.py",
      "    text = str(exc)\n"
-     "    if isinstance(exc, urllib.error.HTTPError):\n"
+     "    if isinstance(exc, urllib.error.HTTPError) \\\n"
+     "            and exc.code == 400:\n"
      "        body = _http_error_body(exc)\n"
      "        if body:\n"
      "            text = text + \" \" + body\n"
-     "    return text",
+     "    return text[:_MIRROR_ERROR_TEXT_LIMIT]",
      "    text = str(exc)\n"
      "    return text  # mutation: HTTPError body never read",
      "test_approvals.TestMirrorFlow."
      "test_flagged_reconcile_gives_up_on_http_error_body"),
+    ("approvals: only a 400 HTTPError body steers the classifier",
+     "bin/telegram.py",
+     "    if isinstance(exc, urllib.error.HTTPError) \\\n"
+     "            and exc.code == 400:\n"
+     "        body = _http_error_body(exc)",
+     "    if isinstance(exc, urllib.error.HTTPError):\n"
+     "        body = _http_error_body(exc)"
+     "  # mutation: any status body read",
+     "test_approvals.TestMirrorFlow."
+     "test_resolve_502_http_error_body_is_not_gone"),
+    ("approvals: mirror error text is capped",
+     "bin/telegram.py",
+     "    return text[:_MIRROR_ERROR_TEXT_LIMIT]",
+     "    return text  # mutation: error text uncapped",
+     "test_approvals.TestMirrorFlow."
+     "test_error_text_caps_long_body"),
+    ("approvals N4: edit_failed returns the body-carrying error text",
+     "bin/telegram.py",
+     "                    \"approval_id\": approval_id, \"error\": error_text,",
+     "                    \"approval_id\": approval_id, \"error\": str(exc),"
+     "  # mutation: body dropped from edit_failed",
+     "test_approvals.TestMirrorFlow."
+     "test_resolve_edit_failed_error_carries_http_error_body"),
+    ("approvals N4: the gone decision reads the HTTPError body",
+     "bin/telegram.py",
+     "            gone = _mirror_edit_error_is_gone(error_text)",
+     "            gone = _mirror_edit_error_is_gone(str(exc))"
+     "  # mutation: N4 classifies on bare str(exc)",
+     "test_approvals.TestMirrorFlow."
+     "test_resolve_deleted_message_via_http_error_body"),
     ("approvals: reconcile error text carries the HTTPError body",
      "bin/telegram.py",
      "        # The error text must carry the HTTPError body: the\n"
@@ -1144,7 +1175,7 @@ MUTATIONS = [
      "test_sweep_orphans_drops_old_claims_only"),
     ("approvals N4: a deleted mirror message resolves instead of staying pending",
      "bin/telegram.py",
-     "            gone = _mirror_edit_error_is_gone(exc)",
+     "            gone = _mirror_edit_error_is_gone(error_text)",
      "            gone = False  # mutation: gone messages never resolve",
      "test_approvals.TestMirrorFlow."
      "test_resolve_deleted_message_records_resolution"),
@@ -1360,6 +1391,66 @@ MUTATIONS = [
      "Settings may be changed",
      "test_slim_prompt.TestSlimPrompt."
      "test_slim_prompt_anchors_present"),
+    ("rich: mirror send keeps parse_mode HTML",
+     "bin/telegram.py",
+     'return send_text(chat_id, text, parse_mode="HTML")',
+     "return send_text(chat_id, text)",
+     "test_approvals.TestMirrorFlow."
+     "test_notify_default_send_is_html"),
+    ("rich: mirror edit keeps parse_mode HTML",
+     "bin/telegram.py",
+     'return edit_text(chat_id, message_id, text, parse_mode="HTML")',
+     "return edit_text(chat_id, message_id, text)",
+     "test_approvals.TestMirrorFlow."
+     "test_resolve_default_edit_is_html"),
+    ("rich: mirror field values stay escaped",
+     "bin/telegram.py",
+     '    line = "<b>%s</b> %s" % (html.escape(label.strip()),\n'
+     "                             html.escape(value))",
+     '    line = "<b>%s</b> %s" % (html.escape(label.strip()),\n'
+     "                             value)",
+     "test_approvals.TestMirrorFlow."
+     "test_format_pending_is_html_and_escapes_values"),
+    ("rich: mirror title stays bold",
+     "bin/telegram.py",
+     '    lines = ["<b>%s</b>" % html.escape(bridge_common.get_string(\n'
+     '        "approvals_pending_title", language=language,',
+     '    lines = [html.escape(bridge_common.get_string(\n'
+     '        "approvals_pending_title", language=language,',
+     "test_approvals.TestMirrorFlow."
+     "test_format_pending_is_html_and_escapes_values"),
+    ("rich: control replies keep parse_mode HTML",
+     "poller/poller.py",
+     '            "parse_mode": "HTML",\n'
+     '            "reply_to_message_id": reply_to,',
+     '            "reply_to_message_id": reply_to,',
+     "test_poller.TestControlReply.test_control_reply_is_html"),
+    ("rich: stuck hint keeps parse_mode HTML",
+     "poller/stuck_watchdog.py",
+     '                    "text": hint_text(runtime_dir),\n'
+     '                    "parse_mode": "HTML",',
+     '                    "text": hint_text(runtime_dir),',
+     "test_keeper_watchdog.TestStuckWatchdog.test_hint_is_html"),
+    ("rich: stop notice keeps parse_mode HTML",
+     "bin/telegram.py",
+     '        send_text(chat_id, stop_notice(), reply_to=reply_to,\n'
+     '                  parse_mode="HTML", skip_stop_check=True)',
+     '        send_text(chat_id, stop_notice(), reply_to=reply_to,\n'
+     "                  skip_stop_check=True)",
+     "test_stop.TestDeliveryHonoursStop."
+     "test_stop_notice_sent_as_html"),
+    ("rich: the relay rule stays in the worker prompt",
+     "docs/worker-prompt.md",
+     "never send a relayed report as plain text",
+     "a relayed report may go out as plain text",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
+    ("rich: the unknown language code stays escaped",
+     "poller/poller.py",
+     "            code=html.escape(args.split()[0]),",
+     "            code=args.split()[0],",
+     "test_i18n.TestLanguageCommand."
+     "test_unknown_code_is_escaped_in_reply"),
 ]
 
 

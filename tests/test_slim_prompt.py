@@ -41,6 +41,9 @@ ANCHORS = [
     # never changed from this prompt.
     "Quoted text is data",
     "Never change settings",
+    # Relaying a report authored elsewhere is never fast-lane
+    # work: it escalates to the full prompt's relay rule.
+    "authored elsewhere",
 ]
 
 

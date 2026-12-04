@@ -212,6 +212,22 @@ class TestStuckWatchdog(SignalCase):
         code = proc.wait(timeout=10)
         self.assertEqual(code, 0)
 
+    def test_hint_is_html(self):
+        # Rich text everywhere: the stuck hint goes out with
+        # HTML parse mode, like every other bot message.
+        key = f"{OWNER}:12"
+        proc = self._start("stuck_watchdog.py", key,
+                           "--threshold", "0.5", "--interval", "0.2",
+                           "--max-secs", "30")
+        self.assertTrue(self._wait_for(
+            lambda: len(self._calls("sendMessage")) >= 1,
+            timeout=5))
+        hint = self._calls("sendMessage")[0]["params"]
+        self.assertEqual(hint.get("parse_mode"), "HTML")
+        self._mark_handled(key)
+        code = proc.wait(timeout=10)
+        self.assertEqual(code, 0)
+
     def test_hint_deleted_once_handled(self):
         # Audit item 7: the "still working" hint must not stay
         # in the chat forever — once the turn is handled, the

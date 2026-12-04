@@ -272,6 +272,17 @@ class TestDeliveryHonoursStop(unittest.TestCase):
             self.assertIn(f"{OWNER}:10",
                           {line.strip() for line in f if line.strip()})
 
+    def test_stop_notice_sent_as_html(self):
+        # The delivery-path stop notice goes through send_text
+        # with parse_mode=HTML, like every other bot message.
+        calls = []
+        with mock.patch.object(
+                telegram, "send_text",
+                side_effect=lambda c, t, **kw: calls.append(kw)):
+            sent = telegram._send_stop_notice(OWNER, reply_to=77)
+        self.assertTrue(sent)
+        self.assertEqual(calls[0].get("parse_mode"), "HTML")
+
     def test_reply_unaffected_for_other_key(self):
         with mock.patch.object(
                 telegram, "send_rich",

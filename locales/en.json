@@ -47,7 +47,7 @@
   "language_current": "Current bot language: {name} ({code})",
   "language_name": "English",
   "language_unknown": "❌ Language “{code}” is not available. Available languages: {languages}",
-  "language_usage": "To change it: /language <code> — e.g. /language fa",
+  "language_usage": "To change it: /language followed by a language code — e.g. /language fa",
   "menu_app": "🧩 App",
   "menu_books": "📚 Study",
   "menu_chats": "💬 Chats",

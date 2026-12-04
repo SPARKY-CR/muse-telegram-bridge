@@ -47,7 +47,7 @@
   "language_current": "زبان فعلی ربات: {name} ({code})",
   "language_name": "فارسی",
   "language_unknown": "❌ زبان «{code}» موجود نیست. زبان‌های موجود: {languages}",
-  "language_usage": "برای تغییر زبان: /language <code> — مثال: /language en",
+  "language_usage": "برای تغییر زبان: /language و کد زبان — مثال: /language en",
   "menu_app": "🧩 اپ",
   "menu_books": "📚 مطالعه",
   "menu_chats": "💬 چت‌ها",

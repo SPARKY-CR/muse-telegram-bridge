@@ -198,6 +198,17 @@ class TestLanguageCommand(LanguageRuntimeCase):
         self.assertFalse(os.path.exists(
             os.path.join(self.d, "settings.json")))
 
+    def test_unknown_code_is_escaped_in_reply(self):
+        # The control replies are sent with HTML parse mode:
+        # the echoed unknown code is owner-typed text and must
+        # never reach the message as live markup.
+        reply = poller.handle_language_command(
+            self.d, self.handled,
+            self._payload("/language <b>xx</b>"))
+        self.assertIn("&lt;b&gt;xx&lt;/b&gt;", reply)
+        self.assertNotIn("<b>xx</b>", reply)
+        self.assertEqual(bc.current_language(self.d), "fa")
+
 
 class TestVersionCommand(LanguageRuntimeCase):
     def test_version_reply_and_handled(self):

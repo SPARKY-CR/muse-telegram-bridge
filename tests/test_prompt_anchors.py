@@ -59,6 +59,13 @@ ANCHORS = [
     # watcher must tell "fixed" from "gave up".
     "re-run `mirror_resolve` with its stored status",
     "reconcile_abandoned",
+    # Round-5 review item 1: the prompt must not claim
+    # mirror_list shows fixed-vs-abandoned — clearing the
+    # flag leaves the same stored state for both outcomes,
+    # and the one-time reconcile_abandoned signal in the
+    # resolve call's own result is not stored anywhere.
+    "`mirror_list` shows only the stored decision status",
+    "is not stored anywhere",
     # N3: /approvals answers are built with approvals_format
     # so the fixed notice line is always present.
     "never hand-write the notice line",
@@ -66,6 +73,14 @@ ANCHORS = [
     # helper-stamped keys) — compare by hash, never by
     # equality against the payload originally sent.
     "compare only the payload hash",
+    # Rich text everywhere: relayed reports and notifications
+    # (authored in the main chat, by a scheduled job, or by
+    # another session) are rendered as rich messages, never
+    # forwarded as plain text; helper-built fragments are
+    # already HTML and are embedded as they stand.
+    "Relayed reports and notifications",
+    "never send a relayed report as plain text",
+    "already Telegram HTML",
 ]
 
 

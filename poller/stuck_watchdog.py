@@ -133,6 +133,7 @@ def main():
                 result = telegram.call("sendMessage", {
                     "chat_id": args.chat_id,
                     "text": hint_text(runtime_dir),
+                    "parse_mode": "HTML",
                     "reply_to_message_id": message_id,
                     "allow_sending_without_reply": True,
                 }, timeout=15)

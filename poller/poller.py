@@ -59,6 +59,7 @@ Usage:
 import argparse
 import datetime
 import fcntl
+import html
 import json
 import os
 import signal
@@ -1162,11 +1163,16 @@ def _send_control_reply(chat_id, reply_to, text, log_path,
                         fail_label="control reply"):
     """Best-effort fixed reply for a mechanical control command,
     sent by the poller itself (the turn never reaches the
-    worker)."""
+    worker). Always HTML parse mode, like every other bot
+    message: the texts are fixed locale strings (no markup of
+    their own) plus values the handlers escape before they get
+    here (the /language unknown-code echo), so nothing raw can
+    break the parse or inject formatting."""
     try:
         telegram.call("sendMessage", {
             "chat_id": chat_id,
             "text": text,
+            "parse_mode": "HTML",
             "reply_to_message_id": reply_to,
             "allow_sending_without_reply": True,
         }, timeout=10)
@@ -1270,7 +1276,8 @@ def handle_language_command(runtime_dir, handled_path, payload,
     if not code or code not in available:
         return bridge_common.get_string(
             "language_unknown", language=current,
-            code=args.split()[0], languages=", ".join(available))
+            code=html.escape(args.split()[0]),
+            languages=", ".join(available))
     telegram.settings_set(language=code, runtime_dir=runtime_dir)
     try:
         telegram.set_commands()
