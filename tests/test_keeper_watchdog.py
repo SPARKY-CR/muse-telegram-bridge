@@ -28,7 +28,14 @@ def call(method, params=None, timeout=30):
             f.write(json.dumps({"method": method, "params": params}) + "\\n")
     except OSError:
         pass
+    if method == "sendMessage":
+        return {"ok": True, "result": {"message_id": 4242}}
     return {"ok": True, "result": {}}
+
+
+def delete_message(chat_id, message_id):
+    return call("deleteMessage",
+                {"chat_id": chat_id, "message_id": message_id})
 '''
 
 
@@ -204,6 +211,26 @@ class TestStuckWatchdog(SignalCase):
         self._mark_handled(key)
         code = proc.wait(timeout=10)
         self.assertEqual(code, 0)
+
+    def test_hint_deleted_once_handled(self):
+        # Audit item 7: the "still working" hint must not stay
+        # in the chat forever — once the turn is handled, the
+        # watchdog deletes its own hint message.
+        key = f"{OWNER}:13"
+        proc = self._start("stuck_watchdog.py", key,
+                           "--threshold", "0.5", "--interval", "0.2",
+                           "--max-secs", "30")
+        self.assertTrue(self._wait_for(
+            lambda: len(self._calls("sendMessage")) >= 1,
+            timeout=5))
+        self._mark_handled(key)
+        code = proc.wait(timeout=10)
+        self.assertEqual(code, 0)
+        deletes = self._calls("deleteMessage")
+        self.assertEqual(len(deletes), 1)
+        self.assertEqual(deletes[0]["params"]["message_id"], 4242)
+        self.assertEqual(str(deletes[0]["params"]["chat_id"]),
+                         str(OWNER))
 
     def test_no_hint_when_handled_before_threshold(self):
         key = f"{OWNER}:12"

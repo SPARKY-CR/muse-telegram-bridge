@@ -42,6 +42,18 @@ ANCHORS = [
     # A failed fast-lane reply is already handled: never retry
     # it (release-pass addition, from the Claude review).
     "do not retry; the failure is logged",
+    # B2: confirmation payloads must carry the discriminator
+    # the sensitivity derivation reads — the canonical
+    # command name — and never the server-written step keys.
+    '"command": "done"',
+    "Never put `confirm_step` or `step_of` in a payload",
+    # N3: /approvals answers are built with approvals_format
+    # so the fixed notice line is always present.
+    "never hand-write the notice line",
+    # N7: the returned payload is the stored payload (with
+    # helper-stamped keys) — compare by hash, never by
+    # equality against the payload originally sent.
+    "compare only the payload hash",
 ]
 
 

@@ -27,6 +27,14 @@ the hint to stuck_watchdog.log, and a second watchdog for the same
 message exits at once (flock on a lock file under the runtime dir,
 named by a hash of the key — no predictable /tmp pidfiles).
 
+The hint cleanup is best-effort too, and deliberately documented
+as such: once the turn is handled the watchdog deletes its hint
+via the helper's delete_message, but the delete can still fail —
+Telegram refuses deletes of messages older than 48 hours, the
+API call can error, or this process can be killed first — and
+then the hint simply stays in the chat. A failed delete is
+logged, never retried forever and never fatal.
+
 The handled.txt check is mtime-cached. The runtime dir is passed
 explicitly (--runtime-dir) so the watchdog always watches the same
 handled.txt the agent writes, wherever the scripts live. The hint
@@ -94,26 +102,57 @@ def main():
         log("skip %s watchdog already running" % args.key)
         return 0
     log("start %s chat=%s" % (args.key, args.chat_id))
+    def delete_hint():
+        """Best-effort hint cleanup through the helper's
+        delete_message (the same function the CLI exposes):
+        failures are logged, never raised (see the module
+        docstring for why a hint can legitimately survive)."""
+        if hint_message_id is None:
+            return
+        try:
+            telegram.delete_message(args.chat_id, hint_message_id)
+            log("hint deleted for %s" % args.key)
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            log("hint delete failed for %s: %s" % (args.key, exc))
+
     deadline = time.time() + args.max_secs
     hint_at = time.time() + args.threshold
     hint_sent = False
+    hint_message_id = None
     while time.time() < deadline:
         if handled.contains(args.key):
+            # The turn finished: the hint has served its
+            # purpose, so delete it instead of leaving a stale
+            # "still working" message in the chat forever
+            # (multi-message audit item 7).
+            delete_hint()
             log("stop %s handled" % args.key)
             return 0
         if not hint_sent and time.time() >= hint_at:
             try:
-                telegram.call("sendMessage", {
+                result = telegram.call("sendMessage", {
                     "chat_id": args.chat_id,
                     "text": hint_text(runtime_dir),
                     "reply_to_message_id": message_id,
                     "allow_sending_without_reply": True,
                 }, timeout=15)
+                sent = result.get("result") \
+                    if isinstance(result, dict) else None
+                if isinstance(sent, dict) \
+                        and isinstance(sent.get("message_id"), int):
+                    hint_message_id = sent["message_id"]
                 log("hint sent for %s" % args.key)
             except Exception as exc:  # noqa: BLE001 - watchdog is best-effort
                 log("hint failed for %s: %s" % (args.key, exc))
             hint_sent = True
         time.sleep(args.interval)
+    # Final check before giving up: a turn handled in the last
+    # interval still gets its hint cleaned up, instead of the
+    # cleanup depending on the loop happening to poll again.
+    if hint_message_id is not None and handled.contains(args.key):
+        delete_hint()
+        log("stop %s handled" % args.key)
+        return 0
     log("stop %s timeout %.0fs" % (args.key, args.max_secs))
     return 0
 

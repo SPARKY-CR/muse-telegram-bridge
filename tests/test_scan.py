@@ -909,11 +909,89 @@ class TestSettingsAndFastLane(ScanTestCase):
         self.assertEqual(
             payload["new_messages"][0].get("fast_lane"), True)
 
-    def test_no_fast_lane_for_two_messages(self):
+    def test_fast_lane_for_two_plain_messages(self):
+        # Slim-lane expansion: several plain typed messages in
+        # one wake ALL carry the stamp — the worker acks them
+        # all, answers them together in one reply on the newest
+        # entry, and marks the rest handled.
+        self._append(_msg(1), _msg(2))
+        payload = self._scan()
+        self.assertEqual(len(payload["new_messages"]), 2)
+        for entry in payload["new_messages"]:
+            self.assertEqual(entry.get("fast_lane"), True)
+
+    def test_fast_lane_for_three_plain_messages(self):
+        self._append(_msg(1), _msg(2), _msg(3))
+        payload = self._scan()
+        self.assertEqual(len(payload["new_messages"]), 3)
+        for entry in payload["new_messages"]:
+            self.assertEqual(entry.get("fast_lane"), True)
+
+    def test_no_fast_lane_when_one_of_two_is_a_command(self):
+        # One non-plain entry poisons the whole wake: the
+        # multi-message stamp is all-or-nothing, so a mixed
+        # wake takes the full path for every entry.
+        self._append(_msg(1), _msg(2, text="/status"))
+        payload = self._scan()
+        self.assertEqual(len(payload["new_messages"]), 2)
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_when_one_of_two_is_a_photo(self):
+        upd = _msg(2)
+        upd["message"].pop("text")
+        upd["message"]["photo"] = [{"file_id": "ph1"}]
+        self._append(_msg(1), upd)
+        payload = self._scan()
+        self.assertEqual(len(payload["new_messages"]), 2)
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_when_one_of_two_has_a_placeholder(self):
+        # B1 extended to multi-entry wakes: one entry with a
+        # fallback placeholder keeps EVERY entry off the fast
+        # lane (the combined fast-lane reply would leave that
+        # placeholder orphaned).
+        with open(os.path.join(self.tmp.name, "placeholders.json"),
+                  "w") as f:
+            json.dump({f"{OWNER}:42": {"placeholder_message_id": 9999,
+                                       "draft_id": 42}}, f)
+        self._append(_msg(1), _msg(2, message_id=42))
+        payload = self._scan()
+        self.assertEqual(len(payload["new_messages"]), 2)
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+
+    def test_no_fast_lane_when_a_drop_rides_along(self):
+        # A dropped notice in the same wake keeps even a plain
+        # fresh message off the fast lane: the turn must report
+        # the drop, which is full-path work.
+        self._append(_msg(1))
+        self._scan(retry_after=600)
+        with open(self.pending) as f:
+            data = json.load(f)
+        entry = data["entries"]["1"]
+        entry["first_woken_at"] = time.time() - 25 * 3600
+        entry["woken_at"] = time.time() - 601
+        with open(self.pending, "w") as f:
+            json.dump(data, f)
+        self._append(_msg(2))
+        payload = self._scan(retry_after=600)
+        self.assertEqual(len(payload["dropped"]), 1)
+        self.assertEqual(len(payload["new_messages"]), 1)
+        self.assertNotIn("fast_lane", payload["new_messages"][0])
+
+    def test_fast_lane_multi_never_written_to_pending(self):
+        # B2, layer (a), multi-entry: the stamps live only on
+        # the wake copies; pending.json must stay stamp-free or
+        # a later redelivery would inherit them.
         self._append(_msg(1), _msg(2))
         payload = self._scan()
         for entry in payload["new_messages"]:
-            self.assertNotIn("fast_lane", entry)
+            self.assertEqual(entry.get("fast_lane"), True)
+        with open(self.pending) as f:
+            raw = f.read()
+        self.assertNotIn("fast_lane", raw)
 
     def test_no_fast_lane_for_a_command(self):
         self._append(_msg(1, text="/status"))
@@ -921,6 +999,77 @@ class TestSettingsAndFastLane(ScanTestCase):
         entry = payload["new_messages"][0]
         self.assertEqual(entry["command_class"], "command")
         self.assertNotIn("fast_lane", entry)
+
+    def test_fast_lane_entries_carry_prompt_slim(self):
+        # Round-5 follow-up: the fast-lane stamp carries the
+        # explicit "prompt": "slim" alongside "fast_lane"
+        # (its absence means the full prompt).
+        self._append(_msg(1), _msg(2))
+        payload = self._scan()
+        for entry in payload["new_messages"]:
+            self.assertEqual(entry.get("fast_lane"), True)
+            self.assertEqual(entry.get("prompt"), "slim")
+
+    def test_no_prompt_field_without_fast_lane(self):
+        self._append(_msg(1, text="/status"))
+        payload = self._scan()
+        entry = payload["new_messages"][0]
+        self.assertNotIn("fast_lane", entry)
+        self.assertNotIn("prompt", entry)
+
+    def test_prompt_never_written_to_pending(self):
+        # Like fast_lane, the prompt stamp lives only on the
+        # wake copies; pending.json must stay stamp-free or a
+        # later redelivery would inherit it.
+        self._append(_msg(1), _msg(2))
+        payload = self._scan()
+        for entry in payload["new_messages"]:
+            self.assertEqual(entry.get("prompt"), "slim")
+        with open(self.pending) as f:
+            raw = f.read()
+        self.assertNotIn("fast_lane", raw)
+        self.assertNotIn('"prompt"', raw)
+
+    def test_no_fast_lane_when_too_many_entries(self):
+        # Round-5 follow-up guard: six plain messages in one
+        # wake take the full path, even though each entry
+        # alone is eligible.
+        self._append(*[_msg(i) for i in range(1, 7)])
+        payload = self._scan()
+        self.assertEqual(len(payload["new_messages"]), 6)
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+            self.assertNotIn("prompt", entry)
+
+    def test_fast_lane_at_the_entry_cap(self):
+        # Exactly five entries still stamp (the cap is
+        # inclusive).
+        self._append(*[_msg(i) for i in range(1, 6)])
+        payload = self._scan()
+        for entry in payload["new_messages"]:
+            self.assertEqual(entry.get("fast_lane"), True)
+            self.assertEqual(entry.get("prompt"), "slim")
+
+    def test_no_fast_lane_when_total_text_too_long(self):
+        # Round-5 follow-up guard: one long owner text split
+        # by Telegram into consecutive 4096-char messages
+        # must not all stamp fast_lane — the slim prompt
+        # cannot write a ~80 KB answer from memory.
+        self._append(_msg(1, text="x" * 7000),
+                     _msg(2, text="y" * 7000))
+        payload = self._scan()
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+            self.assertNotIn("prompt", entry)
+
+    def test_fast_lane_at_the_text_cap(self):
+        # Exactly 12,000 chars in total still stamp.
+        self._append(_msg(1, text="x" * 6000),
+                     _msg(2, text="y" * 6000))
+        payload = self._scan()
+        for entry in payload["new_messages"]:
+            self.assertEqual(entry.get("fast_lane"), True)
+            self.assertEqual(entry.get("prompt"), "slim")
 
     def test_no_fast_lane_for_a_photo(self):
         upd = _msg(1)

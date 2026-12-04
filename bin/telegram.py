@@ -91,6 +91,7 @@ import fcntl
 import hashlib
 import html
 import html.parser
+import io
 import json
 import mimetypes
 import os
@@ -144,6 +145,13 @@ def _bridge_runtime_dir():
     return os.environ.get("BRIDGE_DIR") or os.path.join(REPO_DIR, "runtime")
 
 MAX_DOCUMENT_BYTES = 50 * 1024 * 1024  # 50 MB per sent document
+# Default split part size (round-3 review BL-1): parts must
+# PACK into media groups — a group holds at least 2 items
+# and at most ALBUM_MAX_TOTAL_BYTES in total, so a part size
+# of at most a third of the group cap guarantees any number
+# of parts forms valid groups of 2-3. The old 50 MB default
+# made every file over 100 MB unsendable as an album.
+DEFAULT_SPLIT_PART_BYTES = 32 * 1024 * 1024
 MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB per sent voice note
 MAX_VOICE_TEXT_CHARS = 1000  # voice replies stay short
 
@@ -208,6 +216,7 @@ BOT_COMMANDS = [
     {"command": "tasks", "description": "کارهای باز"},
     {"command": "reminders", "description": "یادآوری‌های فعال"},
     {"command": "privacy", "description": "حریم خصوصی و داده‌های پل"},
+    {"command": "approvals", "description": "تأییدهای منتظر تصمیم در اپ"},
     {"command": "remind", "description": "ساخت یادآوری"},
     {"command": "quiz", "description": "آزمون ساده‌ی مطالعه"},
     {"command": "note", "description": "ثبت نکته با پیش‌نمایش"},
@@ -466,7 +475,8 @@ _LOG_METHODS = frozenset({
     "sendMessage", "sendRichMessage", "sendRichMessageDraft",
     "editMessageText", "setMessageReaction", "sendPhoto",
     "sendDocument", "sendVoice", "sendAudio", "sendVideo",
-    "sendAnimation", "sendSticker",
+    "sendAnimation", "sendSticker", "sendMediaGroup",
+    "deleteMessage",
 })
 
 
@@ -504,18 +514,150 @@ def _log_api_call(method, params, result, finalizes=None):
     if finalizes is not None:
         fields["finalizes"] = finalizes
     _log_draft_update("api", **fields)
+    _record_sent_messages(params.get("chat_id"), result)
+
+
+SENT_MESSAGES_FILE = "sent_messages.jsonl"
+SENT_MESSAGES_MAX = 2000  # registry tail kept on disk
+
+
+def _sent_messages_path(runtime_dir=None):
+    return os.path.join(runtime_dir or _bridge_runtime_dir(),
+                        SENT_MESSAGES_FILE)
+
+
+def _record_sent_messages(chat_id, result):
+    """Record the message ids of a successful send in
+    runtime/sent_messages.jsonl (one JSON line per message).
+
+    This registry is what confines the delete_message CLI
+    (round-2 review N3): the worker may only delete messages
+    the bridge itself sent and recorded here — never arbitrary
+    messages in the chat (e.g. the owner's own). Recording is
+    transport-level (hooked into _log_api_call, so EVERY send
+    through this module is captured, whoever the caller is)
+    and best-effort: a registry failure must never fail a
+    send. The file is trimmed to its newest SENT_MESSAGES_MAX
+    lines whenever it grows past twice that.
+
+    Round-3 review, item 6: appends run under an flock on
+    sent_messages.jsonl.lock, and the trim rewrites through
+    a temp file + os.replace. Two bridge processes send
+    concurrently (the poller and a worker helper), and the
+    old lock-free append raced the trim's truncate-rewrite:
+    lines appended during the rewrite were lost, and a
+    reader could catch the file mid-truncate."""
+    try:
+        if not isinstance(result, dict) or not result.get("ok"):
+            return
+        res = result.get("result")
+        sent = res if isinstance(res, list) else [res]
+        ids = [entry["message_id"] for entry in sent
+               if isinstance(entry, dict)
+               and isinstance(entry.get("message_id"), int)
+               and not isinstance(entry.get("message_id"), bool)]
+        if not ids or chat_id is None:
+            return
+        path = _sent_messages_path()
+        import fcntl
+        lock_file = open(path + ".lock", "a", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            with open(path, "a", encoding="utf-8") as f:
+                for message_id in ids:
+                    f.write(json.dumps(
+                        {"chat_id": chat_id,
+                         "message_id": message_id}) + "\n")
+            try:
+                if os.path.getsize(path) > 256 * 1024:
+                    with open(path, encoding="utf-8") as f:
+                        lines = f.readlines()
+                    tmp_path = path + ".tmp.%d" % os.getpid()
+                    with open(tmp_path, "w", encoding="utf-8") as f:
+                        f.writelines(lines[-SENT_MESSAGES_MAX:])
+                    os.replace(tmp_path, path)
+            except OSError:
+                pass
+        finally:
+            lock_file.close()
+    except Exception:  # noqa: BLE001 - registry is best-effort
+        pass
+
+
+def sent_message_registered(chat_id, message_id, runtime_dir=None):
+    """True when (chat_id, message_id) is in the sent-message
+    registry — i.e. the bridge itself sent that message and
+    recorded it. A missing/corrupt registry records nothing,
+    so every delete through the confined path is refused."""
+    try:
+        with open(_sent_messages_path(runtime_dir),
+                  encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) \
+                        and str(entry.get("chat_id")) == str(chat_id) \
+                        and entry.get("message_id") == message_id:
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def http_retry_after(exc):
     """Return Telegram's retry_after seconds for a 429 HTTPError,
-    or None. Reads the error body once."""
+    or None. Reads the error body once — and restores it on
+    the original error afterwards (round-5 review N-1: the
+    body is a stream, and the poller logs the same error
+    after this call, so a later reader must still see it).
+
+    The restore replaces the stream itself, not just the
+    bound read methods: an HTTPError is a
+    _TemporaryFileWrapper whose `readlines()` and iteration
+    delegate to its `file` attribute, while `read()` and
+    `readline()` resolve to instance attributes — restoring
+    only `fp` left `readlines()` and `list(exc)` reading the
+    drained original, and `readinto()` was never rebound at
+    all because `BytesIO` has no `peek` and a single
+    try/except swallowed that AttributeError (round-5
+    follow-up, verified: after the old restore,
+    `readlines()` was [] and `list(exc)` was []). Each
+    assignment below is guarded separately, so one missing
+    method cannot hide the rest. The new stream is a fresh
+    BytesIO owned by this error: transplanting the stream
+    of a rebuilt error would close it again when that
+    rebuilt error is collected (its wrapper finalizer
+    closes its file), so `_http_error_with_body` is not
+    used here — the raw bytes are read once and re-wrapped
+    directly."""
     if not isinstance(exc, urllib.error.HTTPError) or exc.code != 429:
         return None
     try:
-        body = exc.read().decode("utf-8", errors="replace")
+        raw = exc.read()
     except Exception:  # noqa: BLE001 - no body, no retry hint
         return None
-    return bridge_common.parse_retry_after_body(body)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    new_fp = io.BytesIO(raw)
+    for attr in ("fp", "file"):
+        try:
+            setattr(exc, attr, new_fp)
+        except Exception:  # noqa: BLE001 - restore is best-effort
+            pass
+    for name in ("read", "readline", "read1", "peek", "readinto"):
+        try:
+            setattr(exc, name, getattr(new_fp, name))
+        except AttributeError:
+            pass
+    return bridge_common.parse_retry_after_body(
+        raw.decode("utf-8", errors="replace"))
 
 
 class _HTMLTextExtractor(html.parser.HTMLParser):
@@ -559,15 +701,58 @@ def _http_error_body(exc):
         return ""
 
 
-def is_parse_entity_error(exc):
+def _http_error_with_body(exc):
+    """Read an HTTPError body once and return (error, text):
+    `error` is an equivalent HTTPError whose body is still
+    readable, `text` is the decoded body. An HTTPError body
+    is a stream — reading it drains the original, so a
+    handler that inspected it and then re-raised left every
+    later reader (the CLI's error printer included) with an
+    empty body (round-5 review N-1: send_album drained the
+    body and re-raised it empty). Re-raise the returned
+    error, never the drained original — a bare `raise` after
+    this call re-raises the original, not the rebuilt one."""
+    try:
+        raw = exc.read()
+    except Exception:  # noqa: BLE001 - unreadable body
+        return exc, ""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    text = raw.decode("utf-8", errors="replace")
+    rebuilt = urllib.error.HTTPError(
+        exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(raw))
+    return rebuilt, text
+
+
+def is_parse_entity_error(exc, body=None):
     """True only for Telegram's explicit entity-parse rejection.
     Other 400s are real errors and must not trigger a plain-text
-    retry that could duplicate or mask them."""
+    retry that could duplicate or mask them. `body` may carry
+    the error text already read: an HTTPError body is a stream
+    and reads empty the second time, so callers that test
+    several conditions must read it once and pass it in (round-4
+    review B-1: the caption retry never fired because the
+    dimensions check had already drained the body)."""
     if not isinstance(exc, urllib.error.HTTPError) or exc.code != 400:
         return False
-    body = _http_error_body(exc).lower()
+    if body is None:
+        body = _http_error_body(exc)
+    body = body.lower()
     return ("can't parse entities" in body
             or "cannot parse entities" in body)
+
+
+def is_photo_dimensions_error(exc, body=None):
+    """True only for Telegram's PHOTO_INVALID_DIMENSIONS
+    rejection (a photo whose width/height or ratio it refuses):
+    the one album failure a retry as documents can fix. `body`
+    is the error text already read, for the same reason as in
+    is_parse_entity_error — never read the stream twice."""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 400:
+        return False
+    if body is None:
+        body = _http_error_body(exc)
+    return "photo_invalid_dimensions" in body.lower()
 
 
 _ALLOWED_HTML_TAGS = {
@@ -786,6 +971,100 @@ def _send_dirs():
     return [os.path.join(_bridge_runtime_dir(), "outbox")]
 
 
+_MULTIPART_CHUNK_BYTES = 1024 * 1024
+
+
+_MULTIPART_SPOOL_MAX_AGE_SECS = 3600  # a live upload cannot
+# outlive its 120s timeout, so anything older is a crash leftover
+
+
+def _multipart_spool_dir():
+    """Disk-backed dir for spooled multipart bodies, or None
+    to use the system temp dir. /tmp on this VM is a 512 MB
+    tmpfs: a 100 MB group scratch file there IS RAM, which
+    defeats the S-6 streaming (the point was to keep file
+    bytes out of RAM). The bridge runtime dir is disk-backed,
+    so the spool lives under it; creation failure (a
+    read-only runtime) falls back to the system temp dir
+    instead of breaking the send. Spooled files are
+    unlinked at creation, so a crash mid-upload cannot leak
+    them; the stale pass below only clears stray files
+    someone else dropped in the spool dir (round-5
+    follow-up)."""
+    try:
+        base = os.path.join(_bridge_runtime_dir(), "multipart-spool")
+        os.makedirs(base, exist_ok=True)
+        now = time.time()
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            try:
+                if now - os.path.getmtime(path) > \
+                        _MULTIPART_SPOOL_MAX_AGE_SECS:
+                    os.unlink(path)
+            except OSError:
+                pass
+        return base
+    except OSError:
+        return None
+
+
+class _MultipartBody:
+    """One multipart upload body, backed by a spooled temp
+    file (round-5 review S-6): the old bytearray accumulated
+    the whole group in RAM — up to the 100 MB per-group cap —
+    even though the file bytes were already read in 1 MiB
+    chunks. Small bodies stay in memory (spool threshold
+    1 MiB); larger ones spill to disk. http.client streams
+    file-like request data in chunks, so the upload never
+    holds more than one chunk in RAM. `size` counts every
+    byte written: urllib cannot derive a Content-Length from
+    a file object, so the caller must send it explicitly —
+    without it urllib falls back to chunked transfer
+    encoding, which the Bot API does not accept. The spool
+    lives under the runtime dir (see _multipart_spool_dir),
+    not /tmp, so a spilled body is disk, not RAM."""
+
+    def __init__(self, spool_dir=None):
+        if spool_dir is None:
+            spool_dir = _multipart_spool_dir()
+        self._file = tempfile.SpooledTemporaryFile(
+            max_size=_MULTIPART_CHUNK_BYTES, mode="w+b",
+            dir=spool_dir)
+        self.size = 0
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._file.write(data)
+        self.size += len(data)
+
+    def data(self):
+        """The request data: the rewound file, readable from
+        the start by http.client's chunked sender."""
+        self._file.seek(0)
+        return self._file
+
+    def close(self):
+        self._file.close()
+
+
+def _append_file_bytes(body, real):
+    """Append a file to a multipart body in 1 MiB chunks
+    (round-4 review S-6): `body += f.read()` built one whole
+    temporary copy of the file next to the body itself, so a
+    50 MB upload peaked near 100 MB of file bytes alone.
+    Chunked reads keep the extra copy to one chunk. The body
+    is a _MultipartBody (round-5 review S-6): its write()
+    appends to the spooled file, so no whole-file copy ever
+    lands in RAM."""
+    with open(real, "rb") as f:
+        while True:
+            chunk = f.read(_MULTIPART_CHUNK_BYTES)
+            if not chunk:
+                break
+            body.write(chunk)
+
+
 def call_multipart(method, fields, file_field, file_path, timeout=120,
                    max_bytes=None, require_image=None):
     """Call a Bot API method with a file upload (multipart/form-data).
@@ -835,28 +1114,34 @@ def call_multipart(method, fields, file_field, file_path, timeout=120,
     url = f"https://api.telegram.org/bot{token}/{method}"
     check_url(url)
     boundary = uuid.uuid4().hex
-    body = bytearray()
-    for name, value in fields.items():
-        body += f"--{boundary}\r\n".encode("utf-8")
-        body += (f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                 ).encode("utf-8")
-        body += str(value).encode("utf-8") + b"\r\n"
-    filename = bridge_common.escape_multipart_filename(
-        os.path.basename(real))
-    mime, _ = mimetypes.guess_type(real)
-    body += f"--{boundary}\r\n".encode("utf-8")
-    body += (f'Content-Disposition: form-data; name="{file_field}"; '
-             f'filename="{filename}"\r\n').encode("utf-8")
-    body += (f"Content-Type: {mime or 'application/octet-stream'}\r\n\r\n"
-             ).encode("utf-8")
-    with open(real, "rb") as f:
-        body += f.read()
-    body += f"\r\n--{boundary}--\r\n".encode("utf-8")
-    request = urllib.request.Request(
-        url, data=bytes(body),
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST")
+    body = _MultipartBody()
     try:
+        # The body is built inside the try: if the file
+        # vanishes mid-build (_append_file_bytes raising),
+        # the finally still closes the scratch file
+        # (round-5 follow-up — the old build sat before
+        # the try and leaked it).
+        for name, value in fields.items():
+            body.write(f"--{boundary}\r\n".encode("utf-8"))
+            body.write((f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                     ).encode("utf-8"))
+            body.write(str(value).encode("utf-8") + b"\r\n")
+        filename = bridge_common.escape_multipart_filename(
+            os.path.basename(real))
+        mime, _ = mimetypes.guess_type(real)
+        body.write(f"--{boundary}\r\n".encode("utf-8"))
+        body.write((f'Content-Disposition: form-data; name="{file_field}"; '
+                 f'filename="{filename}"\r\n').encode("utf-8"))
+        body.write((f"Content-Type: {mime or 'application/octet-stream'}\r\n\r\n"
+                 ).encode("utf-8"))
+        _append_file_bytes(body, real)
+        body.write(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        request = urllib.request.Request(
+            url, data=body.data(),
+            headers={"Content-Type":
+                     f"multipart/form-data; boundary={boundary}",
+                     "Content-Length": str(body.size)},
+            method="POST")
         with urllib.request.build_opener(NoRedirect()).open(
             request, timeout=timeout
         ) as response:
@@ -865,6 +1150,418 @@ def call_multipart(method, fields, file_field, file_path, timeout=120,
             return result
     except Exception as exc:  # noqa: BLE001 - redacted re-raise
         _redacted_error(exc, token)
+    finally:
+        body.close()
+
+
+def call_multipart_media(method, fields, items, timeout=120):
+    """Call a Bot API method that uploads several files at once
+    (sendMediaGroup). `items` is a list of dicts with "field"
+    (the attach name), "path" (local file) and "kind" ("photo"
+    or "document"); the caller puts "media" (a JSON string whose
+    entries reference attach://<field>) into `fields`. Every
+    file must live in an allow-listed send directory and under
+    its kind's size cap, exactly like call_multipart, and photo
+    items must really be images. Returns (result, [real paths]).
+    """
+    allowed = _send_dirs()
+    resolved = []
+    for item in items:
+        real = None
+        for base in allowed:
+            try:
+                real = bridge_common.validate_inside(
+                    base, item["path"])
+                break
+            except ValueError:
+                continue
+        if real is None:
+            raise ValueError(
+                "send_album refused: %r is outside the allowed "
+                "directories %s" % (item["path"], allowed))
+        if not os.path.isfile(real):
+            raise ValueError(
+                "send_album refused: %r is not a regular file"
+                % item["path"])
+        if item["kind"] == "photo":
+            if not bridge_common.is_image_file(real):
+                raise ValueError(
+                    "send_album refused: %r is not an image file"
+                    % item["path"])
+            cap = bridge_common.MAX_PHOTO_BYTES
+        else:
+            cap = MAX_DOCUMENT_BYTES
+        size = os.path.getsize(real)
+        if size > cap:
+            raise ValueError(
+                "send_album refused: %d bytes exceeds the %d "
+                "byte cap" % (size, cap))
+        resolved.append((item, real, size))
+
+    # Per-group cap (round-2 review N2): the multipart body
+    # streams from a scratch file (round-5 review S-6), so an
+    # uncapped group of ten near-cap files would still need a
+    # ~1 GB scratch file. Refuse a group whose TOTAL size
+    # exceeds the per-group cap, with a clear error, before a
+    # single byte is read.
+    total = sum(size for _item, _real, size in resolved)
+    if total > ALBUM_MAX_TOTAL_BYTES:
+        raise ValueError(
+            "send_album refused: the group's total size %d "
+            "bytes exceeds the %d byte per-group cap; split "
+            "the files into smaller groups"
+            % (total, ALBUM_MAX_TOTAL_BYTES))
+    resolved = [(item, real) for item, real, _size in resolved]
+
+    token = get_token()
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    check_url(url)
+    boundary = uuid.uuid4().hex
+    body = _MultipartBody()
+    try:
+        # Built inside the try, as in call_multipart: a file
+        # vanishing mid-build must still close the scratch
+        # file (round-5 follow-up).
+        for name, value in fields.items():
+            body.write(f"--{boundary}\r\n".encode("utf-8"))
+            body.write((f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                     ).encode("utf-8"))
+            body.write(str(value).encode("utf-8") + b"\r\n")
+        for item, real in resolved:
+            filename = bridge_common.escape_multipart_filename(
+                os.path.basename(real))
+            mime, _ = mimetypes.guess_type(real)
+            body.write(f"--{boundary}\r\n".encode("utf-8"))
+            body.write((f'Content-Disposition: form-data; '
+                     f'name="{item["field"]}"; '
+                     f'filename="{filename}"\r\n').encode("utf-8"))
+            body.write((f"Content-Type: {mime or 'application/octet-stream'}\r\n\r\n"
+                     ).encode("utf-8"))
+            _append_file_bytes(body, real)
+            body.write(b"\r\n")
+        body.write(f"--{boundary}--\r\n".encode("utf-8"))
+        request = urllib.request.Request(
+            url, data=body.data(),
+            headers={"Content-Type":
+                     f"multipart/form-data; boundary={boundary}",
+                     "Content-Length": str(body.size)},
+            method="POST")
+        with urllib.request.build_opener(NoRedirect()).open(
+            request, timeout=timeout
+        ) as response:
+            result = read_json_response(response)
+            _log_api_call(method, fields, result)
+            return result, [real for _item, real in resolved]
+    except Exception as exc:  # noqa: BLE001 - redacted re-raise
+        _redacted_error(exc, token)
+    finally:
+        body.close()
+
+
+ALBUM_MAX_ITEMS = 10  # Telegram media-group limit
+# Per-group cap for one media group (round-2 review N2,
+# wording round-5 review S-7): the cap is per GROUP, not
+# per album — a split file's parts may travel in several
+# groups. The multipart body streams from a scratch file
+# (round-5 review S-6), so the cap now bounds the scratch
+# file, not memory.
+ALBUM_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+
+
+def _album_kind(path):
+    """Album item kind for a path: "photo" for a real image,
+    else "document". Voice notes can never join an album
+    (Telegram limitation), so they are not produced here."""
+    return "photo" if bridge_common.is_image_file(path) else "document"
+
+
+def _album_wire_kind(path):
+    """The kind an item can actually go on the wire as.
+
+    An image only qualifies as a Telegram "photo" at or under
+    the photo cap; a larger image must travel as a document
+    instead of being refused outright (round-2 review B1)."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = None  # validation below reports the real problem
+    if _album_kind(path) == "photo" and size is not None \
+            and size <= bridge_common.MAX_PHOTO_BYTES:
+        return "photo"
+    return "document"
+
+
+def send_album(chat_id, paths, caption=None, parse_mode=None,
+               reply_to=None):
+    """Send several files as ONE Telegram media group (album).
+
+    This is the answer to one answer arriving as many separate
+    file messages (multi-message audit items 1 and 2): the
+    parts of a split large file, or the several files of one
+    answer, go out in a single sendMediaGroup call and land as
+    one grouped message. Telegram allows 2-10 items per group;
+    for more parts the caller sends consecutive albums (see
+    send_album_groups, which balances them). The caption (at
+    most 1024 visible chars in Telegram, validated up front)
+    rides on the FIRST item only. An HTML caption rejected for
+    entity parsing retries once as plain stripped text.
+    Document items are deleted from the outbox after a
+    successful send, like send_document; photos are kept, like
+    send_photo. When reply_to names a turn the owner cancelled
+    with /stop, the album is suppressed and only the stop
+    notice goes out.
+
+    Group types are HOMOGENEOUS (round-2 review B1): the
+    sendMediaGroup documentation only allows documents in a
+    group with their own kind, and Telegram rejects a mixed
+    photo+document group outright. So when any item must go
+    as a document, EVERY item goes as a document; only an
+    all-photo group (every image within the photo cap) goes
+    as photos. An over-photo-cap image degrades to a document
+    instead of failing the whole album."""
+    if reply_to is not None \
+            and _reply_stopped(chat_id, reply_to):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return {"ok": True, "result": {"stopped": True}}
+    if parse_mode not in (None, "HTML"):
+        raise ValueError(f"unsupported parse_mode: {parse_mode!r}")
+    _validate_caption(caption, parse_mode)
+    paths = [str(p) for p in paths]
+    if not 2 <= len(paths) <= ALBUM_MAX_ITEMS:
+        raise ValueError(
+            "send_album refused: a media group needs 2-%d items, "
+            "got %d" % (ALBUM_MAX_ITEMS, len(paths)))
+    wire_kinds = [_album_wire_kind(path) for path in paths]
+    if "document" in wire_kinds:
+        wire_kinds = ["document"] * len(paths)
+
+    def _build(kinds):
+        built_items = []
+        built_media = []
+        for i, path in enumerate(paths):
+            kind = kinds[i]
+            _validate_album_item(path, kind)
+            field = "file%d" % i
+            entry = {"type": kind, "media": "attach://" + field}
+            if i == 0 and caption:
+                entry["caption"] = (sanitize_html(caption)
+                                    if parse_mode == "HTML"
+                                    else caption)
+                if parse_mode:
+                    entry["parse_mode"] = parse_mode
+            built_items.append(
+                {"field": field, "path": path, "kind": kind})
+            built_media.append(entry)
+        built_fields = {"chat_id": chat_id,
+                        "media": json.dumps(built_media)}
+        if reply_to is not None:
+            built_fields["reply_to_message_id"] = reply_to
+            built_fields["allow_sending_without_reply"] = "true"
+        return built_items, built_media, built_fields
+
+    items, media, fields = _build(wire_kinds)
+    try:
+        result, reals = call_multipart_media(
+            "sendMediaGroup", fields, items)
+    except urllib.error.HTTPError as exc:
+        # Round-5 review N-1: the error body is a stream — read
+        # it ONCE and only for 400s (the retry conditions only
+        # apply to those), and re-raise a REBUILT error carrying
+        # the cached body: the old code read the body for every
+        # code and re-raised the drained original, so a caller
+        # that needed the body after the re-raise (the CLI's
+        # error printer) saw nothing. A bare `raise` here would
+        # re-raise the drained original, not the rebuilt one.
+        if exc.code != 400:
+            raise
+        exc, body = _http_error_with_body(exc)
+        if "photo" in wire_kinds \
+                and is_photo_dimensions_error(exc, body):
+            # Round-3 review, item 8: Telegram rejected one
+            # photo's dimensions — retry the WHOLE group as
+            # documents instead of failing the album.
+            wire_kinds = ["document"] * len(paths)
+            items, media, fields = _build(wire_kinds)
+            stopped = _stopped_reply_result(chat_id, reply_to)
+            if stopped is not None:
+                return stopped
+            result, reals = call_multipart_media(
+                "sendMediaGroup", fields, items)
+        elif parse_mode == "HTML" and caption \
+                and is_parse_entity_error(exc, body):
+            media[0]["caption"] = strip_html_tags(caption)
+            media[0].pop("parse_mode", None)
+            fields["media"] = json.dumps(media)
+            stopped = _stopped_reply_result(chat_id, reply_to)
+            if stopped is not None:
+                return stopped
+            result, reals = call_multipart_media(
+                "sendMediaGroup", fields, items)
+        else:
+            raise exc
+    if isinstance(result, dict) and result.get("ok"):
+        for item, real in zip(items, reals):
+            # Cleanup follows the file's NATURAL kind, not the
+            # wire type: a photo that had to travel as a
+            # document is still kept, like send_photo.
+            if _album_kind(item["path"]) == "document":
+                try:
+                    os.unlink(real)
+                except OSError:
+                    pass
+    return result
+
+
+def send_album_groups(chat_id, paths, caption=None, parse_mode=None,
+                      reply_to=None):
+    """Send more than one album's worth of files as consecutive
+    media groups, grouped by COUNT and BYTES (round-2 review
+    N1, round-3 review BL-1): bridge_common.album_group_plan
+    balances the groups (11 files go as 6+5, never 10+1,
+    which send_album would refuse) AND keeps every group's
+    total size under the per-group cap — grouping by count
+    alone let three 50 MB split parts form one 150 MB group
+    the transport then refused, breaking the split-then-album
+    flow for every file over 100 MB. The caption rides on
+    the first item of the FIRST group only. Returns the list
+    of per-group results; a stopped reply_to suppresses every
+    group and sends only the stop notice."""
+    paths = [str(p) for p in paths]
+    if len(paths) < 2:
+        raise ValueError(
+            "send_album_groups refused: need at least 2 files, "
+            "got %d" % len(paths))
+    if reply_to is not None \
+            and _reply_stopped(chat_id, reply_to):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return [{"ok": True, "result": {"stopped": True}}]
+    sizes = []
+    for path in paths:
+        try:
+            sizes.append(os.path.getsize(path))
+        except OSError:
+            sizes.append(0)  # send_album reports the real error
+    plan = bridge_common.album_group_plan(
+        sizes, ALBUM_MAX_ITEMS, ALBUM_MAX_TOTAL_BYTES)
+    results = []
+    for index, indices in enumerate(plan):
+        group = [paths[i] for i in indices]
+        # Round-4 review S-4: EVERY group carries the reply_to,
+        # not just the first. send_album checks the stop marker
+        # for its reply_to, so a /stop landing between groups
+        # used to suppress only group one and send the rest
+        # anyway; now each group re-checks before sending.
+        results.append(send_album(
+            chat_id, group,
+            caption=caption if index == 0 else None,
+            parse_mode=parse_mode,
+            reply_to=reply_to))
+    return results
+
+
+def _paths_total_bytes(paths):
+    """Total size of the given paths (0 for unreadable ones);
+    used to route an album send through the grouping path
+    when the per-group cap — not the item count — is what
+    forces more than one group."""
+    total = 0
+    for path in paths:
+        try:
+            total += os.path.getsize(path)
+        except OSError:
+            pass
+    return total
+
+
+def _validate_album_item(path, kind):
+    """Up-front validation for one album item, mirroring the
+    single-send validators: documents go through the full
+    document validator (allow-list, no symlinks, regular file,
+    50 MB cap); photos must resolve inside a send directory,
+    be real images and fit the photo cap. The transport
+    re-validates every file again before upload."""
+    if kind == "document":
+        return _validate_document_path(path)
+    allowed = _send_dirs()
+    real = None
+    for base in allowed:
+        try:
+            real = bridge_common.validate_inside(base, path)
+            break
+        except ValueError:
+            continue
+    if real is None:
+        raise ValueError(
+            "send_album refused: %r is outside the allowed "
+            "directories %s" % (path, allowed))
+    if not bridge_common.is_image_file(real):
+        raise ValueError(
+            "send_album refused: %r is not an image file" % path)
+    if os.path.getsize(real) > bridge_common.MAX_PHOTO_BYTES:
+        raise ValueError(
+            "send_album refused: %d bytes exceeds the %d byte "
+            "photo cap" % (os.path.getsize(real),
+                           bridge_common.MAX_PHOTO_BYTES))
+    return real
+
+
+def split_outbox_file(path, part_bytes=DEFAULT_SPLIT_PART_BYTES):
+    """Split a file from the send/outbox allow-list into parts
+    of at most part_bytes, ready for send_album. The source
+    must be a regular non-symlink file inside a send directory
+    (same confinement as send_document, minus the size cap —
+    splitting is exactly what an over-cap file needs). Parts
+    land next to the source. Returns the part paths in order.
+    """
+    if os.path.islink(path):
+        raise ValueError(
+            "split_file refused: %r is a symlink" % path)
+    allowed = _send_dirs()
+    real = None
+    for base in allowed:
+        try:
+            real = bridge_common.validate_inside(base, path)
+            break
+        except ValueError:
+            continue
+    if real is None:
+        raise ValueError(
+            "split_file refused: %r is outside the allowed "
+            "directories %s" % (path, allowed))
+    if not os.path.isfile(real):
+        raise ValueError(
+            "split_file refused: %r is not a regular file" % path)
+    return bridge_common.split_file_parts(real, part_bytes)
+
+
+def delete_message(chat_id, message_id, recorded_only=False):
+    """Delete one message the bot sent (Bot API deleteMessage).
+
+    Used to clean up transient bridge messages that must not
+    linger in the chat — e.g. the stuck watchdog's "still
+    working" hint once the turn is handled (multi-message
+    audit item 7); the watchdog calls this function directly.
+
+    With recorded_only=True (the CLI path, round-2 review
+    N3), the delete is confined to messages the bridge itself
+    sent and recorded in the sent-message registry — the same
+    style of confinement as the outbox allow-list for sends.
+    Without it, a prompt-injected worker could delete ANY
+    message in the chat by id, including the owner's own
+    messages. Internal bridge callers (the watchdog, the
+    placeholder cleanup in edit_rich) already hold ids of
+    messages they themselves sent, so they use the plain
+    path."""
+    message_id = int(message_id)
+    if recorded_only and not sent_message_registered(
+            chat_id, message_id):
+        raise ValueError(
+            "delete_message refused: message %d in chat %s is "
+            "not in the bridge's sent-message registry; only "
+            "messages the bridge itself sent can be deleted "
+            "through the CLI" % (message_id, chat_id))
+    return call("deleteMessage", {
+        "chat_id": chat_id, "message_id": message_id})
 
 
 def download_dir():
@@ -980,13 +1677,23 @@ class PartialSendError(RuntimeError):
 
 
 def _send_chunks(chat_id, chunks, reply_to=None, markup=None,
-                 parse_mode=None, protect_content=False):
+                 parse_mode=None, protect_content=False,
+                 numbered=False):
     """Send pre-split chunks. Only the first chunk carries the
     reply reference and markup. A failure after the first chunk
     raises PartialSendError; a first-chunk failure raises the
-    original error, since nothing was delivered."""
+    original error, since nothing was delivered. With
+    numbered=True and more than one chunk, every chunk is
+    prefixed "(i/n) " so the owner can see the split and its
+    order instead of guessing which piece follows which
+    (multi-message audit item 4); callers split with
+    _split_for_send so the prefix never pushes a chunk past
+    the Telegram limit."""
     results = []
+    total = len(chunks)
     for i, chunk in enumerate(chunks):
+        if numbered and total > 1:
+            chunk = "(%d/%d) %s" % (i + 1, total, chunk)
         params = {"chat_id": chat_id, "text": chunk,
                   "link_preview_options": {"is_disabled": True}}
         if parse_mode:
@@ -1012,6 +1719,20 @@ def _send_chunks(chat_id, chunks, reply_to=None, markup=None,
     return results
 
 
+NUMBERING_RESERVE = 16  # chars reserved for the "(i/n) " prefix
+
+
+def _split_for_send(text):
+    """Split plain text for send_text, reserving room for the
+    chunk-numbering prefix when the text must be split at all,
+    so a numbered chunk never exceeds Telegram's limit."""
+    if len(text) <= bridge_common.MAX_MESSAGE_CHARS:
+        return [text] if text else [""]
+    return bridge_common.split_text(
+        text, limit=bridge_common.MAX_MESSAGE_CHARS
+        - NUMBERING_RESERVE)
+
+
 def send_text(chat_id, text, reply_to=None, markup=None,
               parse_mode=None, protect_content=False,
               strip_urls_flag=False, skip_stop_check=False):
@@ -1028,7 +1749,7 @@ def send_text(chat_id, text, reply_to=None, markup=None,
     notice itself passes skip_stop_check, or it would suppress
     itself)."""
     if reply_to is not None and not skip_stop_check \
-            and _key_stopped(f"{chat_id}:{reply_to}"):
+            and _reply_stopped(chat_id, reply_to):
         _send_stop_notice(chat_id, reply_to=reply_to)
         return [{"ok": True, "result": {"stopped": True}}]
     if parse_mode not in (None, "HTML"):
@@ -1040,24 +1761,28 @@ def send_text(chat_id, text, reply_to=None, markup=None,
         plain = strip_html_tags(sanitized)
         if len(plain) > bridge_common.MAX_MESSAGE_CHARS:
             return _send_chunks(
-                chat_id, bridge_common.split_text(plain),
+                chat_id, _split_for_send(plain),
                 reply_to=reply_to, markup=markup,
-                protect_content=protect_content)
+                protect_content=protect_content, numbered=True)
         try:
             return _send_chunks(chat_id, [sanitized],
                                 reply_to=reply_to, markup=markup,
                                 parse_mode="HTML",
                                 protect_content=protect_content)
         except urllib.error.HTTPError as exc:
-            if not is_parse_entity_error(exc):
-                raise
+            if exc.code == 400:
+                exc, body = _http_error_with_body(exc)
+            else:
+                body = ""
+            if not is_parse_entity_error(exc, body):
+                raise exc
             return _send_chunks(
-                chat_id, bridge_common.split_text(plain),
+                chat_id, _split_for_send(plain),
                 reply_to=reply_to, markup=markup,
-                protect_content=protect_content)
-    return _send_chunks(chat_id, bridge_common.split_text(text),
+                protect_content=protect_content, numbered=True)
+    return _send_chunks(chat_id, _split_for_send(text),
                         reply_to=reply_to, markup=markup,
-                        protect_content=protect_content)
+                        protect_content=protect_content, numbered=True)
 
 
 RICH_MAX_CHARS = 32768  # Telegram Rich Message content limit
@@ -1189,18 +1914,77 @@ def edit_rich(chat_id, message_id, text, rtl=False, markdown=False):
     source_key = _placeholder_source_key(chat_id, int(message_id))
     if source_key and _key_stopped(source_key):
         # Editing a cancelled turn's placeholder into its
-        # answer: suppress it and put the notice in its place.
+        # answer: suppress it. The owner gets exactly one stop
+        # notice: the key is CLAIMED under the stop lock first
+        # (round-2 review B2 — the same claim discipline as
+        # _send_stop_notice). If another sender already claimed
+        # it, the notice is theirs and the placeholder is
+        # deleted rather than turned into a second copy; if we
+        # claimed it, the placeholder itself becomes the
+        # (single) notice.
+        runtime = _bridge_runtime_dir()
+        claim_taken = False
         try:
-            return edit_text(chat_id, int(message_id), stop_notice())
+            claimed = bridge_common.claim_stop_notice(
+                runtime, _notice_group_keys(runtime, source_key))
+            claim_taken = True
+        except Exception:  # noqa: BLE001 - fall through to edit
+            claimed = [source_key]
+        if not claimed:
+            # The other sender claimed the notice; the
+            # placeholder just goes away. Best-effort
+            # (round-3 review, item 3): the placeholder may
+            # be undeletable (already deleted, or older than
+            # Telegram's 48h delete window) and that must
+            # never fail the edit path.
+            try:
+                delete_message(chat_id, int(message_id))
+            except Exception:  # noqa: BLE001 - best-effort
+                pass
+            return {"ok": True, "result": {"stopped": True}}
+        try:
+            return edit_text(chat_id, int(message_id),
+                             stop_notice())
         except Exception:  # noqa: BLE001 - fall back to a notice
-            _send_stop_notice(chat_id)
+            if claim_taken:
+                # Release only a claim this call actually
+                # took (round-3 review, item 4).
+                try:
+                    bridge_common.release_stop_notice(
+                        runtime, claimed)
+                except Exception:  # noqa: BLE001 - best-effort
+                    pass
+            _send_stop_notice(chat_id, key=source_key)
             return {"ok": True, "result": {"stopped": True}}
     params = {"chat_id": chat_id, "message_id": int(message_id),
               "rich_message": _rich_message(text, rtl, markdown)}
     return call("editMessageText", params, timeout=60)
 
 
+MAX_CAPTION_CHARS = 1024  # Telegram's caption limit (visible chars)
+
+
+def _validate_caption(caption, parse_mode=None):
+    """Refuse an over-long caption BEFORE the API call
+    (round-2 review N5): Telegram rejects a caption whose
+    VISIBLE length exceeds 1024 chars with an opaque 400, so
+    check the visible length up front (tags/entities resolved
+    for HTML, plain length otherwise) and fail with a clear
+    message the worker can act on."""
+    if not caption:
+        return
+    visible = (visible_html_length(caption)
+               if parse_mode == "HTML" else len(str(caption)))
+    if visible > MAX_CAPTION_CHARS:
+        raise ValueError(
+            "caption refused: %d visible characters exceeds "
+            "Telegram's %d character caption limit; shorten "
+            "the caption or send the text as its own message"
+            % (visible, MAX_CAPTION_CHARS))
+
+
 def _caption_fields(chat_id, caption=None, parse_mode=None):
+    _validate_caption(caption, parse_mode)
     fields = {"chat_id": chat_id}
     if caption:
         fields["caption"] = (sanitize_html(caption)
@@ -1218,7 +2002,7 @@ def send_photo(chat_id, photo_path, caption=None, parse_mode=None,
     names a turn the owner cancelled with /stop, the photo is
     suppressed and only the stop notice goes out."""
     if reply_to is not None \
-            and _key_stopped(f"{chat_id}:{reply_to}"):
+            and _reply_stopped(chat_id, reply_to):
         _send_stop_notice(chat_id, reply_to=reply_to)
         return {"ok": True, "result": {"stopped": True}}
     if parse_mode not in (None, "HTML"):
@@ -1230,14 +2014,21 @@ def send_photo(chat_id, photo_path, caption=None, parse_mode=None,
     try:
         return call_multipart("sendPhoto", fields, "photo", photo_path)
     except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            exc, body = _http_error_with_body(exc)
+        else:
+            body = ""
         if parse_mode != "HTML" or not caption \
-                or not is_parse_entity_error(exc):
-            raise
+                or not is_parse_entity_error(exc, body):
+            raise exc
         plain_fields = _caption_fields(
             chat_id, strip_html_tags(caption))
         if reply_to is not None:
             plain_fields["reply_to_message_id"] = reply_to
             plain_fields["allow_sending_without_reply"] = "true"
+        stopped = _stopped_reply_result(chat_id, reply_to)
+        if stopped is not None:
+            return stopped
         return call_multipart("sendPhoto", plain_fields, "photo",
                               photo_path)
 
@@ -1289,7 +2080,7 @@ def send_document(chat_id, document_path, caption=None,
     owner cancelled with /stop, the document is suppressed and
     only the stop notice goes out."""
     if reply_to is not None \
-            and _key_stopped(f"{chat_id}:{reply_to}"):
+            and _reply_stopped(chat_id, reply_to):
         _send_stop_notice(chat_id, reply_to=reply_to)
         return {"ok": True, "result": {"stopped": True}}
     if parse_mode not in (None, "HTML"):
@@ -1304,14 +2095,24 @@ def send_document(chat_id, document_path, caption=None,
             "sendDocument", fields, "document", real,
             max_bytes=MAX_DOCUMENT_BYTES, require_image=False)
     except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            exc, body = _http_error_with_body(exc)
+        else:
+            body = ""
         if parse_mode != "HTML" or not caption \
-                or not is_parse_entity_error(exc):
-            raise
+                or not is_parse_entity_error(exc, body):
+            raise exc
         plain_fields = _caption_fields(
             chat_id, strip_html_tags(caption))
         if reply_to is not None:
             plain_fields["reply_to_message_id"] = reply_to
             plain_fields["allow_sending_without_reply"] = "true"
+        stopped = _stopped_reply_result(chat_id, reply_to)
+        if stopped is not None:
+            # Return directly: assigning the stopped result to
+            # `result` would let the post-send cleanup below
+            # delete the outbox file although nothing was sent.
+            return stopped
         result = call_multipart(
             "sendDocument", plain_fields, "document", real,
             max_bytes=MAX_DOCUMENT_BYTES, require_image=False)
@@ -1374,7 +2175,7 @@ def send_voice(chat_id, voice_path, caption=None, parse_mode=None,
     cancelled with /stop, the voice note is suppressed and only
     the stop notice goes out."""
     if reply_to is not None \
-            and _key_stopped(f"{chat_id}:{reply_to}"):
+            and _reply_stopped(chat_id, reply_to):
         _send_stop_notice(chat_id, reply_to=reply_to)
         return {"ok": True, "result": {"stopped": True}}
     if parse_mode not in (None, "HTML"):
@@ -1389,14 +2190,24 @@ def send_voice(chat_id, voice_path, caption=None, parse_mode=None,
             "sendVoice", fields, "voice", real,
             max_bytes=MAX_VOICE_BYTES, require_image=False)
     except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            exc, body = _http_error_with_body(exc)
+        else:
+            body = ""
         if parse_mode != "HTML" or not caption \
-                or not is_parse_entity_error(exc):
-            raise
+                or not is_parse_entity_error(exc, body):
+            raise exc
         plain_fields = _caption_fields(
             chat_id, strip_html_tags(caption))
         if reply_to is not None:
             plain_fields["reply_to_message_id"] = reply_to
             plain_fields["allow_sending_without_reply"] = "true"
+        stopped = _stopped_reply_result(chat_id, reply_to)
+        if stopped is not None:
+            # Return directly: assigning the stopped result to
+            # `result` would let the post-send cleanup below
+            # delete the outbox file although nothing was sent.
+            return stopped
         result = call_multipart(
             "sendVoice", plain_fields, "voice", real,
             max_bytes=MAX_VOICE_BYTES, require_image=False)
@@ -1446,7 +2257,7 @@ def voice_reply(chat_id, lang, text, caption=None, reply_to=None):
     cancelled with /stop, synthesis never runs and only the
     stop notice goes out."""
     if reply_to is not None \
-            and _key_stopped(f"{chat_id}:{reply_to}"):
+            and _reply_stopped(chat_id, reply_to):
         _send_stop_notice(chat_id, reply_to=reply_to)
         return {"ok": True, "result": {"stopped": True}}
     if text is None or not str(text).strip():
@@ -1571,7 +2382,15 @@ def edit_text(chat_id, message_id, text, markup=None,
     try:
         return call("editMessageText", params)
     except urllib.error.HTTPError as exc:
-        body = _http_error_body(exc)
+        # Round-5 review N-1: the body is a stream — the two
+        # checks below already test the cached text, but the
+        # final re-raise must carry a rebuilt error whose body
+        # is still readable (a bare `raise` re-raises the
+        # drained original). Only 400s are inspected.
+        if exc.code == 400:
+            exc, body = _http_error_with_body(exc)
+        else:
+            body = ""
         if exc.code == 400 and "message is not modified" in body:
             return {"ok": True, "result": {"message_id": message_id,
                                            "unchanged": True}}
@@ -1586,7 +2405,7 @@ def edit_text(chat_id, message_id, text, markup=None,
             if markup:
                 plain_params["reply_markup"] = markup
             return call("editMessageText", plain_params)
-        raise
+        raise exc
 
 
 def _count_handled(handled_path):
@@ -1690,7 +2509,8 @@ def _load_entries(path):
     return entries if isinstance(entries, dict) else {}
 
 
-_DAILY_COUNT_KEY_RE = re.compile(r"^(confirm|quiz):\d{4}-\d{2}-\d{2}$")
+_DAILY_COUNT_KEY_RE = re.compile(
+    r"^(confirm|quiz):\d{4}-\d{2}-\d{2}$")
 
 
 def _load_ui_state(path):
@@ -1809,6 +2629,120 @@ MAX_OPEN_CONFIRMS = 3
 DAILY_CONFIRM_CAP = 20
 DAILY_QUIZ_CAP = 20
 
+# Kinds that execute only through confirm_begin: the plain
+# confirmation. (The approvals-mirror approval_action kind
+# was deferred in the Claude re-review (N5): it had no
+# producer and no consumer, so the "no decisions from
+# Telegram" rule for it rested on prompt wording alone. If a
+# mirror-originated confirmation is ever needed, re-add it
+# with a real producer, its own TTL/daily caps, and tests.)
+CONFIRM_KINDS = ("confirm",)
+# Two-step confirmation for the sensitive class (W3): the
+# first valid tap on a sensitive entry only arms a second
+# entry with this TTL; execution needs a tap on that one.
+SECOND_STEP_TTL_SECS = 120
+
+# Append-only confirmation audit log (W2): the action ledger
+# records reservations and outcomes, but until now nothing
+# recorded that a preview was SHOWN, that an entry expired
+# undecided, or that an invalid tap was rejected. Every gate
+# event lands here as one JSON line — shown / begun /
+# committed / failed / expired / rejected_invalid — with the
+# entry id and the payload HASH, never the payload itself.
+CONFIRM_AUDIT_FILE = "confirm-audit.jsonl"
+CONFIRM_AUDIT_EVENTS = ("shown", "first_tap", "begun",
+                        "committed", "failed", "expired",
+                        "rejected_invalid")
+
+
+def _audit_command_name(data):
+    """The normalized command name of a stored payload, or
+    None — the audit log names the command without storing
+    the payload (N6)."""
+    if not isinstance(data, dict):
+        return None
+    return bridge_common.normalize_command_name(data.get("command"))
+
+
+def _confirm_audit(runtime_dir, event, entry_id=None, kind=None,
+                   payload_hash=None, detail=None, now=None,
+                   step_of=None, command=None):
+    """Append one event to runtime/confirm-audit.jsonl.
+
+    Best-effort by design: an audit failure must never break
+    the confirmation flow it observes, so OSErrors are
+    swallowed — but they are reported on stderr now (N6),
+    instead of losing the record invisibly. The line carries
+    no payload and no chat data — only the event, the entry
+    id, the kind, and the payload hash, which is enough to
+    reconstruct what happened from the ledger without storing
+    anything sensitive twice. step_of links a second-step
+    entry to the first entry it was armed from, and command
+    is the normalized command name, so a dispute can be
+    reconstructed from the log alone.
+
+    Growth: the file is append-only with no rotation. At the
+    20-confirmations-a-day cap each confirmation writes a
+    handful of short lines, so growth is a few megabytes a
+    year — no rotation is needed now; revisit if the cap or
+    the event set grows."""
+    if event not in CONFIRM_AUDIT_EVENTS:
+        return
+    current = time.time() if now is None else float(now)
+    record = {"ts": current, "event": event,
+              "entry_id": entry_id, "kind": kind,
+              "payload_hash": payload_hash}
+    if detail:
+        record["detail"] = detail
+    if step_of is not None:
+        record["step_of"] = step_of
+    if command is not None:
+        record["command"] = command
+    path = _runtime_file(CONFIRM_AUDIT_FILE, runtime_dir,
+                         "TELEGRAM_CONFIRM_AUDIT_FILE")
+    try:
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        lock_file = open(path + ".lock", "a", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            lock_file.close()
+    except OSError as exc:
+        # N6: a swallowed audit failure used to be invisible;
+        # say so on stderr instead of silently losing the
+        # record.
+        print(f"confirm audit write failed: {exc}", file=sys.stderr)
+
+
+def confirm_audit_events(runtime_dir=None):
+    """Read the confirmation audit log as a list of event
+    dicts (oldest first). A missing or corrupt line never
+    breaks the read: bad lines are skipped."""
+    path = _runtime_file(CONFIRM_AUDIT_FILE, runtime_dir,
+                         "TELEGRAM_CONFIRM_AUDIT_FILE")
+    events = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return events
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            events.append(record)
+    return events
+
 
 def _owner_id(runtime_dir=None):
     for env in ("BRIDGE_CHAT_ID", "TELEGRAM_CHAT_ID"):
@@ -1911,13 +2845,21 @@ def ui_put(kind, data, chat_id, message_id=None, ttl_secs=1800,
             not isinstance(message_id, int)
             or isinstance(message_id, bool) or message_id < 0):
         raise ValueError("ui_put refused: invalid message binding")
-    if kind == "confirm" and message_id is not None:
+    if kind in CONFIRM_KINDS and message_id is not None:
         raise ValueError(
             "ui_put refused: confirm entries bind with ui_bind "
             "after the preview is sent")
     current = time.time() if now is None else float(now)
     derived_turn = None
-    if kind == "confirm":
+    if kind in CONFIRM_KINDS:
+        if not isinstance(data, dict):
+            # B2: a confirm payload that is not an object
+            # carries no "command", so no sensitivity could
+            # ever be derived from it — a JSON list payload
+            # used to execute single-step by default. Refuse
+            # it instead of guessing.
+            raise ValueError(
+                "ui_put refused: confirm payload must be an object")
         if not isinstance(source_key, str) or not source_key.strip():
             raise ValueError(
                 "ui_put refused: confirm requires source_key")
@@ -1932,7 +2874,57 @@ def ui_put(kind, data, chat_id, message_id=None, ttl_secs=1800,
                 "ui_put refused: unknown source entry")
         if isinstance(data, dict):
             data = dict(data)
+            # B1: confirm_step and step_of are server-written
+            # only. A sender-supplied confirm_step: 2 used to
+            # survive verbatim into the stored payload, so the
+            # first tap skipped the first step entirely. Drop
+            # both keys: only confirm_begin may write them,
+            # when it arms the second-step entry itself.
+            data.pop("confirm_step", None)
+            data.pop("step_of", None)
             data["source_turn_class"] = derived_turn
+            # B2-residual: fail-closed command allow-list.
+            # A confirm entry executes exactly one known
+            # confirm command. When the payload names a
+            # command, the normalized name must be one of
+            # them — anything else (a spelling the matcher
+            # did not fold, an unknown action, a substring
+            # such as "donenow") is refused outright.
+            # Defaulting an unknown command to two-step
+            # instead would still present an executable
+            # confirmation for an action the system does
+            # not recognise, and a new command needs a code
+            # change to the allow-list, not a silent
+            # pass-through. A payload with no "command" at
+            # all has no command to classify, so it is
+            # sensitive by default (two-step): a done-shaped
+            # payload used to execute on the first tap
+            # simply by omitting the field.
+            raw_command = data.get("command")
+            if raw_command is None:
+                # B2-residual: no command, no free pass.
+                data["sensitive"] = True
+            else:
+                canonical = bridge_common.normalize_command_name(
+                    raw_command)
+                if canonical is None or canonical \
+                        not in bridge_common.CONFIRM_COMMANDS:
+                    raise ValueError(
+                        "ui_put refused: unknown confirm command")
+                # W3: sensitivity is derived here, never
+                # trusted from the caller alone — a payload
+                # naming a sensitive-class command is
+                # sensitive even when the caller forgot the
+                # flag. The key is stamped only when
+                # sensitive: payloads are executed verbatim,
+                # and an added "sensitive": false would
+                # change every ordinary payload (and its hash
+                # inputs) for no benefit — absence already
+                # means not sensitive to confirm_begin.
+                if data.get("sensitive") is True \
+                        or bridge_common.command_is_sensitive(
+                            canonical):
+                    data["sensitive"] = True
     elif source_key is not None:
         derived_turn = _derive_source_turn_class(
             source_key, runtime_dir)
@@ -1972,11 +2964,11 @@ def ui_put(kind, data, chat_id, message_id=None, ttl_secs=1800,
                 raise ValueError(
                     f"ui_put refused: daily {kind} cap reached")
         replaced = []
-        if kind == "confirm":
+        if kind in CONFIRM_KINDS:
             open_confirms = sorted(
                 (e for e in entries.values()
                  if isinstance(e, dict)
-                 and e.get("kind") == "confirm"
+                 and e.get("kind") == kind
                  and not e.get("consumed")),
                 key=lambda e: e.get("created_at") or 0)
             while len(open_confirms) >= MAX_OPEN_CONFIRMS:
@@ -1991,6 +2983,19 @@ def ui_put(kind, data, chat_id, message_id=None, ttl_secs=1800,
         _save_ui_state(path, entries, daily_counts)
     finally:
         lock_file.close()
+    if kind in CONFIRM_KINDS:
+        _confirm_audit(runtime_dir, "shown", entry_id=entry_id,
+                       kind=kind,
+                       payload_hash=entry["payload_hash"],
+                       command=_audit_command_name(data),
+                       now=current)
+        for replaced_id in replaced:
+            old = entries.get(replaced_id) or {}
+            _confirm_audit(runtime_dir, "expired",
+                           entry_id=replaced_id, kind=kind,
+                           command=_audit_command_name(
+                               old.get("data")),
+                           detail="open_cap", now=current)
     result = dict(entry)
     if replaced:
         result["replaced"] = replaced
@@ -2086,7 +3091,7 @@ def ui_consume(entry_id, kind=None, chat_id=None, message_id=None,
         entries = _gc_ui_entries(loaded_entries, current)
         entry = entries.get(entry_id)
         if isinstance(entry, dict) \
-                and entry.get("kind") == "confirm":
+                and entry.get("kind") in CONFIRM_KINDS:
             _save_ui_state(path, entries, daily_counts)
             return None
         if chat_id is None or not _ui_entry_valid(
@@ -2185,6 +3190,14 @@ def action_commit(action_key, payload_hash=None, payload=None,
               else "failed_at"] = current
         entries[key] = entry
         bridge_common.atomic_write_json(path, {"entries": entries})
+        _confirm_audit(
+            runtime_dir, result,
+            entry_id=key[len("confirm:"):]
+            if key.startswith("confirm:") else None,
+            kind=entry.get("kind"),
+            payload_hash=entry.get("payload_hash"), now=current,
+            step_of=entry.get("step_of"),
+            command=entry.get("command"))
         return True
     finally:
         lock_file.close()
@@ -2203,7 +3216,11 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
     returns begun=False with its state (reserved means the
     outcome is unknown and must not be re-executed). Locked
     mode and read-only media/data turns refuse without
-    consuming the entry.
+    consuming the entry. The returned payload is the stored
+    payload, including helper-stamped keys (sensitive,
+    source_turn_class, confirm_step on step two) — callers
+    compare payloads by hash, never by equality against the
+    payload they originally sent (N7).
 
     The chat and message binding is mandatory: the entry must
     have been bound with ui_bind to the preview message, and
@@ -2214,6 +3231,11 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
             or any(ch.isspace() for ch in entry_id):
         return None
     entry_id = entry_id.strip()
+    if kind not in CONFIRM_KINDS:
+        # Only confirm kinds execute here: a stale or
+        # invented kind (including the deferred
+        # approval_action) can never reserve an action.
+        return None
     action_id = f"confirm:{entry_id}"
     current = time.time() if now is None else float(now)
     ui_path = _runtime_file("ui-state.json", runtime_dir,
@@ -2228,6 +3250,7 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
     try:
         fcntl.flock(ui_lock, fcntl.LOCK_EX)
         loaded_entries, daily_counts = _load_ui_state(ui_path)
+        raw_entry = loaded_entries.get(entry_id)
         entries = _gc_ui_entries(loaded_entries, current)
         entry = entries.get(entry_id)
         payload = entry.get("data") if isinstance(entry, dict) \
@@ -2238,6 +3261,41 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
                 or _payload_hash(payload) != entry.get(
                     "payload_hash"):
             _save_ui_state(ui_path, entries, daily_counts)
+            # W2: an expired entry and an invalid tap are
+            # different events in the audit log; the raw
+            # (pre-GC) entry is what tells them apart.
+            raw_expires = bridge_common.parse_timestamp(
+                raw_entry.get("expires_at")) \
+                if isinstance(raw_entry, dict) else None
+            # N6: the kind is the stored entry's kind, not
+            # the caller's argument — the caller may name a
+            # different kind, and the log must say what was
+            # actually rejected.
+            stored_kind = raw_entry.get("kind") \
+                if isinstance(raw_entry, dict) else None
+            audit_kind = stored_kind or kind
+            audit_command = _audit_command_name(
+                raw_entry.get("data")) \
+                if isinstance(raw_entry, dict) else None
+            if raw_expires is not None and raw_expires <= current:
+                _confirm_audit(runtime_dir, "expired",
+                               entry_id=entry_id, kind=audit_kind,
+                               command=audit_command, now=current)
+            else:
+                _confirm_audit(runtime_dir, "rejected_invalid",
+                               entry_id=entry_id, kind=audit_kind,
+                               command=audit_command, now=current)
+            return None
+        if not isinstance(payload, dict):
+            # B2: a confirm payload that is not an object
+            # carries no command, so no sensitivity could ever
+            # be derived from it. ui_put refuses such payloads
+            # now; a stored one can only be pre-fix state, and
+            # it must never execute single-step by default.
+            _save_ui_state(ui_path, entries, daily_counts)
+            _confirm_audit(runtime_dir, "rejected_invalid",
+                           entry_id=entry_id, kind=kind,
+                           now=current)
             return None
         source_turn = entry.get("source_turn_class") or turn_class
         if isinstance(payload, dict) and payload.get(
@@ -2251,6 +3309,66 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
             _save_ui_state(ui_path, entries, daily_counts)
             return {"begun": False, "reason": "locked",
                     "entry_id": entry_id, "action_id": action_id}
+        if isinstance(payload, dict) \
+                and payload.get("sensitive") is True \
+                and entry.get("step_of") is None:
+            # W3, first tap on a sensitive entry: consume this
+            # entry and arm a second-step entry with a short
+            # TTL. "Is this step two" is read only from the
+            # server-written entry["step_of"] (B1): the
+            # payload's own confirm_step is never trusted —
+            # ui_put strips any sender-supplied value, and the
+            # only entry carrying step_of is the one
+            # confirm_begin armed itself below. Nothing is
+            # reserved in the ledger yet — the action can only
+            # begin from the second entry, and only after the
+            # owner taps it on the (edited) preview message it
+            # gets bound to.
+            step2_id = secrets.token_hex(16)
+            step2_data = dict(payload)
+            step2_data["confirm_step"] = 2
+            step2 = {
+                "id": step2_id,
+                "kind": entry.get("kind"),
+                "chat_id": entry.get("chat_id"),
+                "message_id": None,
+                "bound": False,
+                "created_at": current,
+                "expires_at": current + SECOND_STEP_TTL_SECS,
+                "consumed": False,
+                "source_turn_class": entry.get(
+                    "source_turn_class"),
+                "payload_hash": _payload_hash(step2_data),
+                "data": step2_data,
+                "step_of": entry_id,
+            }
+            consumed = dict(entry)
+            consumed["consumed"] = True
+            consumed["consumed_at"] = current
+            consumed["step2_entry"] = step2_id
+            entries[entry_id] = consumed
+            entries[step2_id] = step2
+            _save_ui_state(ui_path, entries, daily_counts)
+            _confirm_audit(runtime_dir, "first_tap",
+                           entry_id=entry_id,
+                           kind=entry.get("kind"),
+                           payload_hash=entry.get("payload_hash"),
+                           command=_audit_command_name(payload),
+                           detail="second_step", now=current)
+            _confirm_audit(runtime_dir, "shown",
+                           entry_id=step2_id,
+                           kind=entry.get("kind"),
+                           payload_hash=step2["payload_hash"],
+                           step_of=entry_id,
+                           command=_audit_command_name(payload),
+                           detail="second_step", now=current)
+            return {"begun": False,
+                    "reason": "second_step_required",
+                    "entry_id": entry_id, "action_id": action_id,
+                    "second_entry_id": step2_id,
+                    "payload": payload,
+                    "payload_hash": step2["payload_hash"],
+                    "expires_at": step2["expires_at"]}
         ledger_lock = open(ledger_path + ".lock", "a",
                            encoding="utf-8")
         try:
@@ -2278,6 +3396,11 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
                 "kind": entry.get("kind"),
                 "turn_class": source_turn,
                 "created_at": current,
+                # N6: the audit log names the command and
+                # links step two to step one without storing
+                # the payload.
+                "command": _audit_command_name(payload),
+                "step_of": entry.get("step_of"),
             }
             # Ledger first: a crash after this write leaves a
             # visible reservation (unknown outcome), never a
@@ -2285,6 +3408,13 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
             bridge_common.atomic_write_json(
                 ledger_path, {"entries": ledger})
             _save_ui_state(ui_path, entries, daily_counts)
+            _confirm_audit(runtime_dir, "begun",
+                           entry_id=entry_id,
+                           kind=entry.get("kind"),
+                           payload_hash=entry.get("payload_hash"),
+                           step_of=entry.get("step_of"),
+                           command=_audit_command_name(payload),
+                           now=current)
             return {"begun": True, "entry_id": entry_id,
                     "action_id": action_id, "payload": payload,
                     "payload_hash": entry.get("payload_hash"),
@@ -2295,6 +3425,393 @@ def confirm_begin(entry_id, kind="confirm", chat_id=None,
             ledger_lock.close()
     finally:
         ui_lock.close()
+
+
+# --- Approvals mirror flow ----------------------------------------------
+# Worker-side flow for the approvals mirror (design section 1).
+# The watcher (an agent cron the operator creates) and the
+# /approvals answer both drive these helpers; the state itself
+# lives in bridge_common (runtime/approvals-mirror.json).
+#
+# The mirror is notification-only: a mirror message has no
+# buttons and no callback, and nothing in this section can
+# record or influence a Sentinel decision. The texts are built
+# exclusively from the approvals_* locale strings, and only
+# three fields ever reach Telegram: the action kind, the
+# target at domain/name level, and times — the caller (the
+# worker) is responsible for passing only those minimal
+# fields; credentials, codes, and content have no parameter
+# to travel in.
+
+def format_approval_pending(kind_label=None, target=None,
+                            time_text=None, language=None,
+                            runtime_dir=None):
+    """The notification text for one pending approval: title,
+    the minimal fields that exist (a missing field is omitted,
+    never guessed), the pending status line, and the fixed
+    honest notice (design 3-2) — always present, never
+    shortened. The free-form fields are sanitized (N3):
+    one collapsed line each, length-capped, so a newline or
+    a 5000-character value can neither forge a line nor push
+    the notice out."""
+    runtime = runtime_dir or _bridge_runtime_dir()
+    kind_label = bridge_common.sanitize_mirror_field(
+        kind_label, bridge_common.MIRROR_FIELD_LIMITS["kind"])
+    target = bridge_common.sanitize_mirror_field(
+        target, bridge_common.MIRROR_FIELD_LIMITS["target"])
+    time_text = bridge_common.sanitize_mirror_field(
+        time_text, bridge_common.MIRROR_FIELD_LIMITS["time"])
+    lines = [bridge_common.get_string(
+        "approvals_pending_title", language=language,
+        runtime_dir=runtime)]
+    if kind_label:
+        lines.append(bridge_common.get_string(
+            "approvals_field_kind", language=language,
+            runtime_dir=runtime, kind=kind_label))
+    if target:
+        lines.append(bridge_common.get_string(
+            "approvals_field_target", language=language,
+            runtime_dir=runtime, target=target))
+    if time_text:
+        lines.append(bridge_common.get_string(
+            "approvals_field_time", language=language,
+            runtime_dir=runtime, time=time_text))
+    lines.append(bridge_common.get_string(
+        "approvals_status_pending", language=language,
+        runtime_dir=runtime))
+    lines.append(bridge_common.get_string(
+        "approvals_notice", language=language,
+        runtime_dir=runtime))
+    return "\n".join(lines)
+
+
+def format_approval_resolved(item, status, time_text=None,
+                             language=None, runtime_dir=None):
+    """The edit text for a resolved mirror message: the
+    resolution line for the status, the same minimal fields
+    the pending message carried, and the decision time. An
+    outcome the history did not establish is rendered with the
+    'unknown' line — never upgraded to a guessed decision.
+    The fields are sanitized exactly like the pending text
+    (N3)."""
+    runtime = runtime_dir or _bridge_runtime_dir()
+    if status not in bridge_common.MIRROR_STATUSES \
+            or status == "pending":
+        raise ValueError(
+            "format_approval_resolved refused: bad status %r"
+            % (status,))
+    kind = target = None
+    if isinstance(item, dict):
+        kind = bridge_common.sanitize_mirror_field(
+            item.get("kind"),
+            bridge_common.MIRROR_FIELD_LIMITS["kind"])
+        target = bridge_common.sanitize_mirror_field(
+            item.get("target"),
+            bridge_common.MIRROR_FIELD_LIMITS["target"])
+    time_text = bridge_common.sanitize_mirror_field(
+        time_text, bridge_common.MIRROR_FIELD_LIMITS["time"])
+    lines = [bridge_common.get_string(
+        "approvals_resolved_%s" % status, language=language,
+        runtime_dir=runtime)]
+    if kind:
+        lines.append(bridge_common.get_string(
+            "approvals_field_kind", language=language,
+            runtime_dir=runtime, kind=kind))
+    if target:
+        lines.append(bridge_common.get_string(
+            "approvals_field_target", language=language,
+            runtime_dir=runtime, target=target))
+    if time_text:
+        lines.append(bridge_common.get_string(
+            "approvals_decision_time", language=language,
+            runtime_dir=runtime, time=time_text))
+    return "\n".join(lines)
+
+
+def _mirror_send_result_id(results):
+    """The message id of a send_text result list, or None."""
+    if isinstance(results, list) and results:
+        first = results[0]
+        if isinstance(first, dict):
+            result = first.get("result")
+            if isinstance(result, dict):
+                message_id = result.get("message_id")
+                if isinstance(message_id, int) \
+                        and not isinstance(message_id, bool):
+                    return message_id
+    return None
+
+
+def _mirror_edit_error_is_gone(exc):
+    """True when an edit error means the message is gone for
+    good (N4): Telegram's 'message to edit not found' (the
+    owner deleted the mirror message) or 'message can't be
+    edited' (too old to edit). Any other error is transient
+    and retried by the next cycle."""
+    text = str(exc).lower()
+    return "message to edit not found" in text \
+        or "message can't be edited" in text
+
+
+def mirror_notify(approval_id, kind_label=None, target=None,
+                  requested_at=None, time_text=None, chat_id=None,
+                  runtime_dir=None, now=None, send_fn=None):
+    """Send the mirror notification for one newly pending
+    approval and record the approval_id <-> message_id
+    mapping. Claim-first: the mapping is recorded (with no
+    message id yet) under the mirror lock BEFORE sending, so
+    two overlapping cycles can never both send; a failed send
+    discards the claim so a later cycle retries cleanly.
+
+    Returns {"sent": True, "mapped": True, "message_id": ...},
+    {"sent": True, "mapped": False, "reason": "mapping_swept",
+    ...} when the claim was swept while the send was in
+    flight, or {"sent": False, "reason":
+    "already_mirrored"|"send_failed", ...}. Only the owner's
+    own chat is ever notified.
+
+    Duplicate window (accepted, N2): the claim is recorded
+    before the send, so if the send succeeds but the process
+    dies before the message id is recorded, the orphaned
+    claim is swept after MIRROR_ORPHAN_MAX_AGE_SECS and the
+    next cycle sends a second notification for the same
+    approval. That duplicate is expected: the timeout window
+    after delivery is the price of never sending two
+    notifications from overlapping cycles."""
+    runtime = runtime_dir or _bridge_runtime_dir()
+    owner = _owner_id(runtime)
+    if owner is None:
+        raise ValueError("mirror_notify refused: owner unknown")
+    chat = _parse_any_chat_id(chat_id) if chat_id is not None \
+        else owner
+    if chat is None or chat != owner:
+        raise ValueError(
+            "mirror_notify refused: mirror notifies only the "
+            "owner's chat")
+    current = time.time() if now is None else float(now)
+    _item, created = bridge_common.mirror_record_pending(
+        runtime, approval_id, chat, None, kind_label, target,
+        requested_at, now=current)
+    if not created:
+        existing = bridge_common.mirror_get(runtime, approval_id)
+        return {"sent": False, "reason": "already_mirrored",
+                "approval_id": approval_id,
+                "message_id": existing.get("message_id")
+                if existing else None,
+                "status": existing.get("status")
+                if existing else None}
+    text = format_approval_pending(
+        kind_label, target, time_text, runtime_dir=runtime)
+    try:
+        results = (send_fn or send_text)(chat, text)
+    except Exception as exc:  # send failed: release the claim
+        bridge_common.mirror_discard(runtime, approval_id)
+        return {"sent": False, "reason": "send_failed",
+                "approval_id": approval_id, "error": str(exc)}
+    message_id = _mirror_send_result_id(results)
+    if message_id is None:
+        bridge_common.mirror_discard(runtime, approval_id)
+        return {"sent": False, "reason": "send_failed",
+                "approval_id": approval_id,
+                "error": "send returned no message id"}
+    filled = bridge_common.mirror_set_message_id(
+        runtime, approval_id, message_id, now=current)
+    if filled is None:
+        # The claim was swept (or re-pointed) while the send
+        # was in flight: the message exists, but the mapping
+        # does not. Report it honestly — sent with mapped
+        # False — instead of claiming a mapping that is not
+        # there: this message will never be edited, and the
+        # next cycle will notify the approval again (the
+        # accepted duplicate window in the docstring).
+        return {"sent": True, "mapped": False,
+                "approval_id": approval_id,
+                "message_id": message_id,
+                "reason": "mapping_swept"}
+    return {"sent": True, "mapped": True,
+            "approval_id": approval_id,
+            "message_id": message_id}
+
+
+def _mirror_reconcile_to_stored(runtime, approval_id, edit_fn):
+    """Edit a resolved mirror item's message to its stored
+    status, so the message can never disagree with the
+    stored outcome. Returns (edited, error): edited is True
+    when the edit landed, error is the failure text when it
+    did not. Used when a resolve loses the race (N1), when
+    a concurrent winner resolved first, and when a flagged
+    item is retried."""
+    item = bridge_common.mirror_get(runtime, approval_id)
+    if item is None or item.get("status") == "pending" \
+            or item.get("message_id") is None:
+        return False, None
+    try:
+        (edit_fn or edit_text)(
+            item.get("chat_id"), item.get("message_id"),
+            format_approval_resolved(
+                item, item["status"],
+                item.get("decision_time_text"),
+                runtime_dir=runtime))
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def mirror_resolve(approval_id, status, time_text=None,
+                   runtime_dir=None, now=None, edit_fn=None):
+    """Resolve one mirrored approval: edit its Telegram
+    message to the resolution text and record the final
+    status. The edit happens BEFORE the state transition, so
+    a failed edit leaves the item pending for the next cycle
+    instead of a resolved record pointing at a stale message.
+    A concurrent resolve that loses the race re-edits the
+    message to the stored (winning) status (N1), so the
+    message can never disagree with the stored outcome. If
+    that re-edit fails, the item is flagged needs_reconcile:
+    a later cycle retries the edit through this same call
+    instead of the mismatch standing forever. Returns
+    {"updated": True, ...} or {"updated": False, "reason":
+    "unknown_approval"|"already_resolved"|"edit_failed",
+    ...}, always with "edited" (whether this call wrote the
+    message)."""
+    runtime = runtime_dir or _bridge_runtime_dir()
+    if status not in bridge_common.MIRROR_STATUSES \
+            or status == "pending":
+        raise ValueError(
+            "mirror_resolve refused: bad status %r" % (status,))
+    item = bridge_common.mirror_get(runtime, approval_id)
+    if item is None:
+        return {"updated": False, "reason": "unknown_approval",
+                "approval_id": approval_id, "edited": False}
+    if item.get("status") != "pending":
+        if item.get("needs_reconcile"):
+            # A previous resolve lost its re-edit: retry it
+            # now, against the stored outcome.
+            edited, error = _mirror_reconcile_to_stored(
+                runtime, approval_id, edit_fn)
+            if edited:
+                bridge_common.mirror_clear_needs_reconcile(
+                    runtime, approval_id, now=now)
+                return {"updated": False,
+                        "reason": "already_resolved",
+                        "approval_id": approval_id,
+                        "status": item.get("status"),
+                        "edited": True, "reconciled": True}
+            return {"updated": False,
+                    "reason": "already_resolved",
+                    "approval_id": approval_id,
+                    "status": item.get("status"),
+                    "edited": False,
+                    "reconcile_error": error}
+        return {"updated": False, "reason": "already_resolved",
+                "approval_id": approval_id,
+                "status": item.get("status"), "edited": False}
+    message_id = item.get("message_id")
+    edited = False
+    if message_id is not None:
+        text = format_approval_resolved(
+            item, status, time_text, runtime_dir=runtime)
+        try:
+            (edit_fn or edit_text)(
+                item.get("chat_id"), message_id, text)
+            edited = True
+        except Exception as exc:
+            failures = bridge_common.mirror_note_edit_failed(
+                runtime, approval_id, now=now)
+            gone = _mirror_edit_error_is_gone(exc)
+            # A concurrent winner may have resolved the item
+            # while this edit was in flight: re-read before
+            # concluding the edit failed, or this call would
+            # report edit_failed for an item that is already
+            # resolved — and no later cycle would retry the
+            # message, which still shows the stale text.
+            current_item = bridge_common.mirror_get(
+                runtime, approval_id)
+            if current_item is not None \
+                    and current_item.get("status") != "pending":
+                edited, error = _mirror_reconcile_to_stored(
+                    runtime, approval_id, edit_fn)
+                if edited:
+                    return {"updated": False,
+                            "reason": "already_resolved",
+                            "approval_id": approval_id,
+                            "status": current_item.get("status"),
+                            "edited": True}
+                bridge_common.mirror_mark_needs_reconcile(
+                    runtime, approval_id, now=now)
+                return {"updated": False,
+                        "reason": "already_resolved",
+                        "approval_id": approval_id,
+                        "status": current_item.get("status"),
+                        "edited": False,
+                        "reconcile_error": error}
+            current = time.time() if now is None else float(now)
+            first_failed = bridge_common.parse_timestamp(
+                current_item.get("edit_first_failed_at")
+                if isinstance(current_item, dict) else None)
+            window_ok = first_failed is not None \
+                and current - first_failed >= \
+                bridge_common.MIRROR_MIN_EDIT_FAILURE_WINDOW_SECS
+            if gone or (failures is not None and failures
+                        >= bridge_common.MIRROR_MAX_EDIT_FAILURES
+                        and window_ok):
+                # N4: the message is gone, or it has failed
+                # to edit on every cycle for N attempts
+                # spanning the window — the item must not
+                # stay pending forever. Record the resolution
+                # without an edit.
+                updated = bridge_common.mirror_mark_resolved(
+                    runtime, approval_id, status,
+                    time_text=time_text, now=now)
+                if updated is not None:
+                    return {"updated": True,
+                            "approval_id": approval_id,
+                            "status": status,
+                            "message_id": message_id,
+                            "edited": False,
+                            "message_gone": gone,
+                            "edit_failures": failures}
+            return {"updated": False, "reason": "edit_failed",
+                    "approval_id": approval_id, "error": str(exc),
+                    "edited": False, "edit_failures": failures}
+    updated = bridge_common.mirror_mark_resolved(
+        runtime, approval_id, status, time_text=time_text, now=now)
+    if updated is None:
+        # N1: this call lost the race — another cycle
+        # resolved the approval first, after its own edit.
+        # This call already edited the message to ITS status
+        # above, so re-edit it to the stored (winning)
+        # status: the message must never disagree with the
+        # stored outcome. The winner's decision time is
+        # stored on the item, so the re-edit reproduces the
+        # winner's text exactly.
+        winner = bridge_common.mirror_get(runtime, approval_id)
+        if winner is not None \
+                and winner.get("status") != "pending" \
+                and winner.get("message_id") is not None:
+            edited, error = _mirror_reconcile_to_stored(
+                runtime, approval_id, edit_fn)
+            if not edited:
+                # The message still shows this call's status
+                # while the stored outcome is the winner's:
+                # flag it, so a later cycle retries the
+                # re-edit instead of the mismatch standing
+                # forever.
+                bridge_common.mirror_mark_needs_reconcile(
+                    runtime, approval_id, now=now)
+                return {"updated": False,
+                        "reason": "already_resolved",
+                        "approval_id": approval_id,
+                        "status": winner.get("status"),
+                        "edited": False,
+                        "reconcile_error": error}
+        return {"updated": False, "reason": "already_resolved",
+                "approval_id": approval_id,
+                "status": winner.get("status") if winner else None,
+                "edited": edited}
+    return {"updated": True, "approval_id": approval_id,
+            "status": status, "message_id": message_id,
+            "edited": edited}
 
 
 SETTINGS_MODES = {"short", "deep", "study", "code"}
@@ -2428,6 +3945,65 @@ def _key_stopped(key):
         return False
 
 
+def _reply_stopped(chat_id, reply_to):
+    """True when a send threaded to `reply_to` in `chat_id`
+    was cancelled — by key OR by media group (round-5 review
+    S-1). A late album item that arrived after the stop has a
+    key the stop marker never recorded (the stop only knew
+    the items that had arrived by then), but the marker does
+    record the item's media_group_id, so a send threaded to
+    that item is still suppressed. Reads the item's group from
+    the runtime inbox; any read failure falls back to the key
+    check alone, never to sending."""
+    if _key_stopped(f"{chat_id}:{reply_to}"):
+        return True
+    runtime = _bridge_runtime_dir()
+    try:
+        marker = bridge_common.load_stop_marker(runtime)
+    except Exception:  # noqa: BLE001 - fall back to the key check
+        return False
+    groups = bridge_common.stopped_media_group_ids(marker)
+    if not groups:
+        return False
+    try:
+        lines = bridge_common.read_inbox_lines(
+            os.path.join(runtime, "inbox.jsonl"))
+    except Exception:  # noqa: BLE001 - fall back to the key check
+        return False
+    for raw in lines:
+        line = bridge_common.decode_inbox_line(raw).strip()
+        if not line:
+            continue
+        try:
+            upd = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        kind, payload = bridge_common.classify(
+            upd, chat_id, allow_groups=True)
+        if kind is None or not isinstance(payload, dict):
+            continue
+        if payload.get("chat_id") != chat_id \
+                or payload.get("message_id") != reply_to:
+            continue
+        mgid = payload.get("media_group_id")
+        if isinstance(mgid, str) and mgid in groups:
+            return True
+        return False
+    return False
+
+
+def _stopped_reply_result(chat_id, reply_to):
+    """The stopped-result dict when a (re)send threaded to
+    `reply_to` was cancelled — and the stop notice has been
+    sent — else None. Checked before every retry send, so a
+    /stop landing between the first attempt and the retry
+    still suppresses it (round-5 review S-4)."""
+    if reply_to is not None and _reply_stopped(chat_id, reply_to):
+        _send_stop_notice(chat_id, reply_to=reply_to)
+        return {"ok": True, "result": {"stopped": True}}
+    return None
+
+
 def _placeholder_source_key(chat_id, placeholder_id):
     """Reverse-lookup a placeholder message id in
     runtime/placeholders.json: returns the source handled key
@@ -2450,15 +4026,122 @@ def _placeholder_source_key(chat_id, placeholder_id):
     return None
 
 
-def _send_stop_notice(chat_id, reply_to=None):
+def _notice_group_keys(runtime, key):
+    """Every handled key of the media group `key` belongs to,
+    read from the runtime inbox (just [key] when the key is
+    not an album item or the inbox cannot be read).
+
+    Round-3 review, item 5: the stop notice is claimed per
+    GROUP, identically on both sides. The poller claims all
+    of a stopped album's keys at once; when this delivery
+    path claimed only the primary's key, the poller could
+    still claim the siblings and send a SECOND notice for
+    the same album. Expanding the claim to the whole group
+    here makes the two sides claim the same set, so exactly
+    one notice goes out, whoever gets there first."""
+    try:
+        chat_id = int(str(key).split(":", 1)[0])
+    except (ValueError, IndexError):
+        return [key]
+    inbox_path = os.path.join(runtime, "inbox.jsonl")
+    target_group = None
+    group_keys = {}
+    try:
+        lines = bridge_common.read_inbox_lines(inbox_path)
+    except Exception:  # noqa: BLE001 - expansion is best-effort
+        return [key]
+    for raw in lines:
+        line = bridge_common.decode_inbox_line(raw).strip()
+        if not line:
+            continue
+        try:
+            upd = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        kind, payload = bridge_common.classify(
+            upd, chat_id, allow_groups=True)
+        if kind is None or not isinstance(payload, dict):
+            continue
+        mgid = payload.get("media_group_id")
+        message_id = payload.get("message_id")
+        if not isinstance(mgid, str) or not mgid \
+                or not isinstance(message_id, int) \
+                or isinstance(message_id, bool):
+            continue
+        item_key = "%s:%s" % (
+            payload.get("chat_id") or chat_id, message_id)
+        group_keys.setdefault(mgid, []).append(item_key)
+        if item_key == key:
+            target_group = mgid
+    if target_group is None:
+        return [key]
+    keys = group_keys.get(target_group) or [key]
+    if key not in keys:
+        keys = [key] + keys
+    # Round-4 review S-1: expand ONLY over keys the stop
+    # marker recorded. A sibling that arrived AFTER the stop
+    # is in the inbox (so the raw group is bigger) but was
+    # never claimed by the poller — claiming it here made the
+    # helper send a SECOND stop notice for the same album
+    # after the poller had already sent the first. The
+    # marker's stopped keys are the whole group as stopped;
+    # anything outside them gets no new claim and no notice.
+    try:
+        marker = bridge_common.load_stop_marker(runtime)
+    except Exception:  # noqa: BLE001 - marker unreadable
+        marker = None
+    if marker is None:
+        # No marker to consult (absent/corrupt): fall back
+        # to the full group rather than dropping a notice
+        # the owner is owed.
+        return keys
+    stopped = bridge_common.stopped_key_set(marker)
+    return [k for k in keys if k in stopped]
+
+
+def _send_stop_notice(chat_id, reply_to=None, key=None):
     """Send the one short notice a stopped turn gets instead of
-    its answer. Best-effort: returns True when it was sent."""
+    its answer. Best-effort: returns True when it was sent.
+
+    Exactly ONE notice per cancelled turn (multi-message audit
+    item 5), now race-free (round-2 review B2): the key is
+    CLAIMED under the stop lock before sending — whichever side
+    (poller or this delivery path) claims it sends the notice,
+    and the other side's claim comes back empty so it sends
+    nothing. For an album turn the claim covers the WHOLE
+    media group (round-3 review, item 5), matching the
+    poller's group claim. A failed send releases the claim,
+    so the notice is never lost to a transient error — but
+    only a claim this call actually took is ever released
+    (round-3 review, item 4): when the claim itself raised,
+    the keys may belong to the other sender's claim. `key`
+    defaults to the reply_to-derived handled key."""
+    notice_key = key
+    if notice_key is None and reply_to is not None:
+        notice_key = f"{chat_id}:{reply_to}"
+    runtime = _bridge_runtime_dir()
+    claimed = []
+    claim_taken = False
+    if notice_key is not None:
+        try:
+            claimed = bridge_common.claim_stop_notice(
+                runtime, _notice_group_keys(runtime, notice_key))
+            claim_taken = True
+        except Exception:  # noqa: BLE001 - dedupe never blocks
+            claimed = [notice_key]
+        if not claimed:
+            return False
     try:
         send_text(chat_id, stop_notice(), reply_to=reply_to,
                   skip_stop_check=True)
-        return True
     except Exception:  # noqa: BLE001 - notice is best-effort
+        if claimed and claim_taken:
+            try:
+                bridge_common.release_stop_notice(runtime, claimed)
+            except Exception:  # noqa: BLE001 - best-effort release
+                pass
         return False
+    return True
 
 
 def reply(key, text, rtl=False, markdown=False, protect_content=False,
@@ -2611,6 +4294,38 @@ def main(argv=None):
                        help="Format the caption as Telegram HTML")
     p_doc.add_argument("--reply-to", type=int, default=None,
                        help="Message id to reply to")
+
+    p_album = sub.add_parser(
+        "send_album",
+        help="Send 2-10 files as ONE media group (album): the "
+             "parts of a split file, or one answer's files")
+    p_album.add_argument("chat_id")
+    p_album.add_argument("paths", nargs="+",
+                         help="Files to group (2-10)")
+    p_album.add_argument("--caption", default=None,
+                         help="Caption for the first item only")
+    p_album.add_argument("--parse-mode", default=None,
+                         choices=["HTML"],
+                         help="Format the caption as Telegram HTML")
+    p_album.add_argument("--reply-to", type=int, default=None,
+                         help="Message id to reply to")
+
+    p_split = sub.add_parser(
+        "split_file",
+        help="Split an outbox file into numbered parts (for "
+             "send_album) and print their paths as JSON")
+    p_split.add_argument("path")
+    p_split.add_argument("--part-size", type=int,
+                         default=DEFAULT_SPLIT_PART_BYTES,
+                         help="Max bytes per part (default: "
+                              "32 MB, so parts always pack into "
+                              "album groups under the 100 MB "
+                              "group cap)")
+
+    p_del = sub.add_parser(
+        "delete_message", help="Delete one message the bot sent")
+    p_del.add_argument("chat_id")
+    p_del.add_argument("message_id", type=int)
 
     p_voice = sub.add_parser("send_voice",
                              help="Send an OGG voice note from a file")
@@ -2781,6 +4496,60 @@ def main(argv=None):
                           choices=["committed", "failed"])
     p_commit.add_argument("--runtime-dir", default=None)
 
+    p_mirror_notify = sub.add_parser(
+        "mirror_notify",
+        help="Send + record the mirror notification for one "
+             "newly pending approval (notification only)")
+    p_mirror_notify.add_argument("approval_id")
+    p_mirror_notify.add_argument("--kind-label", default=None,
+                                 help="Action kind, minimal label")
+    p_mirror_notify.add_argument("--target", default=None,
+                                 help="Target at domain/name level")
+    p_mirror_notify.add_argument("--requested-at", default=None)
+    p_mirror_notify.add_argument("--time-text", default=None,
+                                 help="Preformatted request time")
+    p_mirror_notify.add_argument("--chat-id", default=None)
+    p_mirror_notify.add_argument("--runtime-dir", default=None)
+
+    p_mirror_resolve = sub.add_parser(
+        "mirror_resolve",
+        help="Edit a mirror message to its resolution and "
+             "record the final status")
+    p_mirror_resolve.add_argument("approval_id")
+    p_mirror_resolve.add_argument(
+        "--status", required=True,
+        choices=["allowed", "denied", "expired", "unknown"])
+    p_mirror_resolve.add_argument("--time-text", default=None,
+                                  help="Preformatted decision time")
+    p_mirror_resolve.add_argument("--runtime-dir", default=None)
+
+    p_mirror_list = sub.add_parser(
+        "mirror_list", help="Show the approvals mirror mapping")
+    p_mirror_list.add_argument("--runtime-dir", default=None)
+
+    p_mirror_sweep = sub.add_parser(
+        "mirror_sweep",
+        help="Drop stale claim-first mirror records that never "
+             "got a message id (N2)")
+    p_mirror_sweep.add_argument(
+        "--max-age-secs", type=float, default=None,
+        help="Drop claims older than this many seconds "
+             "(default 300)")
+    p_mirror_sweep.add_argument("--runtime-dir", default=None)
+
+    p_approvals_format = sub.add_parser(
+        "approvals_format",
+        help="Print a mirror message text from the locales "
+             "(pending notification or a resolution)")
+    p_approvals_format.add_argument("--kind-label", default=None)
+    p_approvals_format.add_argument("--target", default=None)
+    p_approvals_format.add_argument("--time-text", default=None)
+    p_approvals_format.add_argument(
+        "--status", default=None,
+        choices=["allowed", "denied", "expired", "unknown"],
+        help="Format a resolution instead of a pending notice")
+    p_approvals_format.add_argument("--runtime-dir", default=None)
+
     p_settings_get = sub.add_parser("settings_get",
                                     help="Read bridge settings")
     p_settings_get.add_argument("--runtime-dir", default=None)
@@ -2898,6 +4667,36 @@ def main(argv=None):
                                    caption=args.caption,
                                    parse_mode=args.parse_mode,
                                    reply_to=args.reply_to)
+        elif args.command == "send_album":
+            require_allowed_chat(args.chat_id, "send_album")
+            if len(args.paths) > ALBUM_MAX_ITEMS \
+                    or _paths_total_bytes(args.paths) \
+                    > ALBUM_MAX_TOTAL_BYTES:
+                # More than one group: balanced consecutive
+                # albums (never a lone final item), grouped by
+                # count AND total bytes.
+                groups = send_album_groups(
+                    args.chat_id, args.paths,
+                    caption=args.caption,
+                    parse_mode=args.parse_mode,
+                    reply_to=args.reply_to)
+                result = {"ok": all(
+                    isinstance(g, dict) and g.get("ok")
+                    for g in groups), "result": groups}
+            else:
+                result = send_album(args.chat_id, args.paths,
+                                    caption=args.caption,
+                                    parse_mode=args.parse_mode,
+                                    reply_to=args.reply_to)
+        elif args.command == "split_file":
+            parts = split_outbox_file(args.path,
+                                      part_bytes=args.part_size)
+            result = {"ok": True, "result": {"parts": parts,
+                                             "count": len(parts)}}
+        elif args.command == "delete_message":
+            require_allowed_chat(args.chat_id, "delete_message")
+            result = delete_message(args.chat_id, args.message_id,
+                                    recorded_only=True)
         elif args.command == "send_voice":
             require_allowed_chat(args.chat_id, "send_voice")
             result = send_voice(args.chat_id, args.voice_path,
@@ -3021,6 +4820,41 @@ def main(argv=None):
                 args.action_key, payload_hash=args.payload_hash,
                 runtime_dir=args.runtime_dir, result=args.result)
             result = {"ok": True, "result": {"committed": committed}}
+        elif args.command == "mirror_notify":
+            result = {"ok": True, "result": mirror_notify(
+                args.approval_id, kind_label=args.kind_label,
+                target=args.target, requested_at=args.requested_at,
+                time_text=args.time_text, chat_id=args.chat_id,
+                runtime_dir=args.runtime_dir)}
+        elif args.command == "mirror_resolve":
+            result = {"ok": True, "result": mirror_resolve(
+                args.approval_id, args.status,
+                time_text=args.time_text,
+                runtime_dir=args.runtime_dir)}
+        elif args.command == "mirror_list":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "items": bridge_common.load_approvals_mirror(
+                    runtime)["items"],
+                "pending": bridge_common.mirror_pending_items(
+                    runtime)}}
+        elif args.command == "mirror_sweep":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "swept": bridge_common.mirror_sweep_orphans(
+                    runtime, max_age_secs=args.max_age_secs)}}
+        elif args.command == "approvals_format":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            if args.status:
+                text = format_approval_resolved(
+                    {"kind": args.kind_label,
+                     "target": args.target}, args.status,
+                    time_text=args.time_text, runtime_dir=runtime)
+            else:
+                text = format_approval_pending(
+                    args.kind_label, args.target, args.time_text,
+                    runtime_dir=runtime)
+            result = {"ok": True, "result": {"text": text}}
         elif args.command == "settings_get":
             result = {"ok": True,
                       "result": settings_get(args.runtime_dir)}

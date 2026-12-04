@@ -199,7 +199,10 @@ class TestSendPhoto(TelegramTestCase):
                 return json.dumps({"ok": True}).encode()
 
         def fake_open(request, timeout=None):
-            captured["data"] = request.data
+            # Round-5 review S-6: the body is a spooled stream
+            # closed once the request returns — read it here,
+            # while the transport holds it.
+            captured["data"] = request.data.read()
             return FakeResponse()
 
         opener = mock.MagicMock()
@@ -603,7 +606,16 @@ class TestSendVoice(TelegramTestCase):
         response.__enter__.return_value = response
         response.__exit__.return_value = False
         opener = mock.MagicMock()
-        opener.open.return_value = response
+
+        def _open(request, timeout=0):
+            # Round-5 review S-6: the body is a spooled stream
+            # closed once the request returns — read it here,
+            # while the transport holds it, and stash the bytes
+            # on the request for the test to assert on.
+            request._captured_body = request.data.read()
+            return response
+
+        opener.open.side_effect = _open
         return mock.patch.object(urllib.request, "build_opener",
                                  return_value=opener), opener
 
@@ -615,9 +627,10 @@ class TestSendVoice(TelegramTestCase):
                                          caption="hi", reply_to=3)
         self.assertTrue(result["ok"])
         request = opener.open.call_args[0][0]
-        self.assertIn(b'name="voice"', request.data)
-        self.assertIn(b'filename="note.ogg"', request.data)
-        self.assertIn(b'name="reply_to_message_id"', request.data)
+        body = request._captured_body
+        self.assertIn(b'name="voice"', body)
+        self.assertIn(b'filename="note.ogg"', body)
+        self.assertIn(b'name="reply_to_message_id"', body)
         self.assertFalse(os.path.exists(path))
 
     def test_voice_non_ogg_refused(self):
@@ -887,7 +900,7 @@ class TestUiStateLedgerSettings(unittest.TestCase):
 
     def test_confirm_begin_replay_hash_and_commit_failed(self):
         with tempfile.TemporaryDirectory() as d:
-            payload = {"action": "done", "task_id": "fake-1",
+            payload = {"command": "note", "task_id": "fake-1",
                        "source_turn_class": "typed"}
             entry = telegram.ui_put(
                 "confirm", payload, 111111111,
@@ -920,7 +933,7 @@ class TestUiStateLedgerSettings(unittest.TestCase):
 
     def test_confirm_begin_reserve_without_commit_unknown(self):
         with tempfile.TemporaryDirectory() as d:
-            payload = {"action": "note", "text": "hello"}
+            payload = {"command": "note", "text": "hello"}
             entry = telegram.ui_put(
                 "confirm", payload, 111111111,
                 runtime_dir=d, now=1000.0,
@@ -974,7 +987,7 @@ class TestUiStateLedgerSettings(unittest.TestCase):
         # gets id 200, and the callback names 200. The entry
         # must bind to 200, never to the source message.
         with tempfile.TemporaryDirectory() as d:
-            payload = {"action": "note", "text": "hello",
+            payload = {"command": "note", "text": "hello",
                        "source_turn_class": "typed"}
             with self.assertRaises(ValueError):
                 telegram.ui_put("confirm", payload, 111111111, 100,
@@ -1071,7 +1084,7 @@ class TestUiStateLedgerSettings(unittest.TestCase):
 
     def test_ui_consume_refuses_confirm_entries(self):
         with tempfile.TemporaryDirectory() as d:
-            payload = {"action": "note", "text": "hello"}
+            payload = {"command": "note", "text": "hello"}
             entry = telegram.ui_put(
                 "confirm", payload, 111111111,
                 runtime_dir=d, now=1000.0,

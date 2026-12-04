@@ -15,6 +15,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 
 # --- Limits -----------------------------------------------------------
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024   # 50 MB per downloaded file
@@ -71,11 +72,65 @@ UNSUPPORTED_KEYS = (
 READ_ONLY_COMMANDS = {
     "start", "menu", "help", "status", "health", "today",
     "schedule", "study", "goals", "goal", "chats", "chat",
-    "search", "tasks", "reminders", "privacy",
+    "search", "tasks", "reminders", "privacy", "approvals",
 }
 CONFIRM_COMMANDS = {
     "remind", "note", "progress", "done", "cancelreminder",
 }
+# The sensitive class of confirm commands (approvals design
+# W3): closing a tracked item and cancelling a reminder are
+# the destructive confirm commands — the action deletes or
+# ends something rather than adding to it — so their
+# confirmation is two-step: the first valid tap only arms a
+# short-lived second entry, and execution needs a second tap
+# on that entry. Additive writes (remind/note/progress) stay
+# single-step.
+SENSITIVE_COMMANDS = {"done", "cancelreminder"}
+
+
+def normalize_command_name(command):
+    """The canonical name of a command value, so every
+    spelling of a command reaches the same name: NFKC
+    (fullwidth "ＤＯＮＥ" is "done"), format characters are
+    dropped ("do<zero-width>ne" is "done"), leading slashes
+    and whitespace are stripped ("/ /done" is "done"), only
+    the first whitespace-separated token counts ("done f-1"
+    is "done", the rest is an argument), a "@botname"
+    suffix is dropped ("/done@mybot" is "done"), trailing
+    slashes and colons are dropped ("done:" is "done"), and
+    separators fold away ("cancel-reminder" and
+    "cancel_reminder" are "cancelreminder"). Returns None
+    for non-strings and empty names. The helper normalizes
+    defensively (B2-residual); the worker prompt still
+    requires the canonical lowercase slash-less form, and
+    ui_put refuses any name outside the confirm-command
+    allow-list, so a spelling this matcher does not fold
+    can never execute single-step by default."""
+    if not isinstance(command, str):
+        return None
+    name = unicodedata.normalize("NFKC", command)
+    name = "".join(
+        ch for ch in name if unicodedata.category(ch) != "Cf")
+    name = re.sub(r"^[/\s]+", "", name)
+    parts = name.split(None, 1)
+    if not parts:
+        return None
+    name = parts[0]
+    name = name.split("@", 1)[0]
+    name = name.rstrip("/:")
+    name = re.sub(r"[-_\s]+", "", name.casefold())
+    return name or None
+
+
+def command_is_sensitive(command):
+    """True when a confirm command belongs to the sensitive
+    (two-step) class. The name is normalized first, so a
+    spelling variant ("/done", "Done") is sensitive exactly
+    like "done" — sensitivity must never depend on payload
+    shape. Unknown and non-confirm commands are never
+    sensitive."""
+    name = normalize_command_name(command)
+    return name is not None and name in SENSITIVE_COMMANDS
 EPHEMERAL_COMMANDS = {"quiz"}
 SETTINGS_COMMANDS = {"lock", "mode", "unlock"}
 # Owner mechanical controls: /stop cancels the work currently
@@ -161,6 +216,7 @@ def apply_command_gate(payload, locked=False):
 # must never un-cancel an earlier one just because its worker
 # was slow to reach the delivery path.
 STOP_MARKER_FILE = "stop.json"
+STOP_LOCK_FILE = "stop.lock"
 MAX_STOPPED_KEYS = 200
 
 
@@ -168,24 +224,92 @@ def stop_marker_path(runtime_dir):
     return os.path.join(runtime_dir, STOP_MARKER_FILE)
 
 
+class _StopMarkerLock:
+    """Exclusive flock on runtime/stop.lock, held across one
+    read-modify-write of stop.json.
+
+    stop.json has TWO writers — the poller (stop commands) and
+    the helper, bin/telegram.py (stop-notice dedupe) — and a
+    plain load-merge-write from both sides loses updates: a
+    stop key recorded by one writer can be overwritten by the
+    other's stale snapshot, un-cancelling a turn whose answer
+    then goes out (round-2 review B2). Every read-modify-write
+    of the marker therefore runs under this lock, with the load
+    happening INSIDE it. Reads alone need no lock: writes are
+    atomic renames, so a reader always sees a whole marker."""
+
+    def __init__(self, runtime_dir, lock_file=STOP_LOCK_FILE):
+        self._runtime_dir = runtime_dir
+        self._lock_file = lock_file
+        self._file = None
+
+    def __enter__(self):
+        if self._runtime_dir:
+            import fcntl
+            os.makedirs(self._runtime_dir, exist_ok=True)
+            self._file = open(
+                os.path.join(self._runtime_dir, self._lock_file),
+                "a", encoding="utf-8")
+            fcntl.flock(self._file, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self._file is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._file, fcntl.LOCK_UN)
+            finally:
+                self._file.close()
+                self._file = None
+        return False
+
+
+def stop_marker_lock(runtime_dir):
+    return _StopMarkerLock(runtime_dir)
+
+
 def write_stop_marker(runtime_dir, scope, chat_id, stop_message_id,
-                      stopped_keys, now=None):
+                      stopped_keys, now=None, media_group_ids=None):
     """Record a stop in runtime/stop.json, merging with any
-    previous marker's keys. Returns the marker dict written."""
-    existing = load_stop_marker(runtime_dir) or {}
-    merged = list(existing.get("stopped_keys") or [])
-    for key in stopped_keys:
-        if key not in merged:
-            merged.append(key)
-    marker = {
-        "scope": scope,
-        "chat_id": chat_id,
-        "stop_message_id": stop_message_id,
-        "stopped_keys": merged[-MAX_STOPPED_KEYS:],
-        "ts": time.time() if now is None else float(now),
-    }
-    atomic_write_json(stop_marker_path(runtime_dir), marker)
-    return marker
+    previous marker's keys. Returns the marker dict written.
+    The merge runs under the stop lock (see _StopMarkerLock):
+    a concurrent notice-dedupe write from the helper must not
+    be able to drop the keys recorded here.
+
+    media_group_ids (round-3 review, item 1): the media groups
+    the stopped keys belong to are recorded too, merged the
+    same way. An album item that only ARRIVES after the stop
+    has a key nobody could have recorded — but its group id
+    is known, so the scan can skip it by group instead of
+    waking a piece of an album the owner already cancelled."""
+    with stop_marker_lock(runtime_dir):
+        existing = load_stop_marker(runtime_dir) or {}
+        merged = list(existing.get("stopped_keys") or [])
+        for key in stopped_keys:
+            if key not in merged:
+                merged.append(key)
+        merged = merged[-MAX_STOPPED_KEYS:]
+        merged_groups = list(existing.get("media_group_ids") or [])
+        for gid in media_group_ids or []:
+            gid = str(gid)
+            if gid not in merged_groups:
+                merged_groups.append(gid)
+        merged_groups = merged_groups[-MAX_STOPPED_KEYS:]
+        # Notice dedupe state survives a later stop write, but only
+        # for keys that are still stopped.
+        notice_keys = [k for k in (existing.get("notice_keys") or [])
+                       if k in merged]
+        marker = {
+            "scope": scope,
+            "chat_id": chat_id,
+            "stop_message_id": stop_message_id,
+            "stopped_keys": merged,
+            "notice_keys": notice_keys,
+            "media_group_ids": merged_groups,
+            "ts": time.time() if now is None else float(now),
+        }
+        atomic_write_json(stop_marker_path(runtime_dir), marker)
+        return marker
 
 
 def load_stop_marker(runtime_dir):
@@ -218,6 +342,546 @@ def is_key_stopped(runtime_dir, key):
     """True when `key` (a handled key like '123:456') was
     cancelled by a /stop or /stopall recorded in runtime_dir."""
     return str(key) in stopped_key_set(load_stop_marker(runtime_dir))
+
+
+def stopped_media_group_ids(marker):
+    """The media_group_ids of a stop marker dict as a set of
+    strings (empty for a missing/malformed marker): every
+    album that had an item cancelled by a stop, so a late
+    sibling can be recognised by group even though its own
+    key was never recorded (round-3 review, item 1)."""
+    if not isinstance(marker, dict):
+        return set()
+    groups = marker.get("media_group_ids")
+    if not isinstance(groups, list):
+        return set()
+    return {g for g in groups if isinstance(g, str) and g}
+
+
+def stop_notice_keys(marker):
+    """Handled keys a stop notice was already delivered for,
+    as a set of strings (empty for a missing/malformed marker).
+
+    The owner gets exactly ONE stop notice per cancelled turn:
+    the poller sends it when the stop command lands and marks
+    the keys here; the delivery path in bin/telegram.py checks
+    here before sending its own, so a suppressed answer never
+    produces a second notice (multi-message audit item 5)."""
+    if not isinstance(marker, dict):
+        return set()
+    keys = marker.get("notice_keys")
+    if not isinstance(keys, list):
+        return set()
+    return {k for k in keys if isinstance(k, str)}
+
+
+def stop_notice_sent(runtime_dir, key):
+    """True when a stop notice for `key` was already delivered
+    (by whichever component got there first)."""
+    return str(key) in stop_notice_keys(load_stop_marker(runtime_dir))
+
+
+def mark_stop_notice_sent(runtime_dir, keys):
+    """Record that the stop notice for `keys` has been
+    delivered. Returns the keys that were newly marked (an
+    empty list when every key was already marked, or when no
+    marker exists). The marker's other fields are preserved.
+    Runs under the stop lock, like every marker write."""
+    with stop_marker_lock(runtime_dir):
+        marker = load_stop_marker(runtime_dir)
+        if marker is None:
+            return []
+        already = stop_notice_keys(marker)
+        newly = []
+        notice = list(marker.get("notice_keys") or [])
+        for key in keys or []:
+            key = str(key)
+            if key not in already and key not in notice:
+                notice.append(key)
+                newly.append(key)
+        if newly:
+            marker["notice_keys"] = notice[-MAX_STOPPED_KEYS:]
+            atomic_write_json(stop_marker_path(runtime_dir), marker)
+        return newly
+
+
+def claim_stop_notice(runtime_dir, keys):
+    """Atomically claim the right to send the stop notice for
+    `keys`: returns the subset not already recorded in the
+    marker's notice_keys, and records exactly that subset —
+    all under the stop lock, so two concurrent senders (the
+    poller and the delivery path) can never both claim the
+    same key and deliver two notices (round-2 review B2: the
+    old check-then-send dedupe raced). The caller sends ONE
+    notice covering the claimed keys; if that send fails it
+    must release the claim with release_stop_notice so the
+    other sender can still deliver the notice."""
+    with stop_marker_lock(runtime_dir):
+        marker = load_stop_marker(runtime_dir)
+        if marker is None:
+            return []
+        already = stop_notice_keys(marker)
+        notice = list(marker.get("notice_keys") or [])
+        claimed = []
+        for key in keys or []:
+            key = str(key)
+            if key not in already and key not in notice:
+                notice.append(key)
+                claimed.append(key)
+        if claimed:
+            marker["notice_keys"] = notice[-MAX_STOPPED_KEYS:]
+            atomic_write_json(stop_marker_path(runtime_dir), marker)
+        return claimed
+
+
+def release_stop_notice(runtime_dir, keys):
+    """Undo a claim_stop_notice for `keys` whose notice send
+    failed, so the notice is not lost: the keys leave
+    notice_keys (under the stop lock) and the next sender to
+    reach the turn can claim and deliver the notice instead.
+    Returns the keys that were actually released."""
+    with stop_marker_lock(runtime_dir):
+        marker = load_stop_marker(runtime_dir)
+        if marker is None:
+            return []
+        notice = list(marker.get("notice_keys") or [])
+        released = []
+        for key in keys or []:
+            key = str(key)
+            if key in notice:
+                notice.remove(key)
+                released.append(key)
+        if released:
+            marker["notice_keys"] = notice
+            atomic_write_json(stop_marker_path(runtime_dir), marker)
+        return released
+
+
+# --- Approvals mirror ---------------------------------------------------
+# The approvals mirror is a NOTIFICATION-ONLY reflection of the
+# Muse permission requests waiting on the owner (approvals
+# design, section 1): one Telegram message per pending approval,
+# edited in place when the approval resolves. It never carries
+# a decision and never executes anything — Sentinel approvals
+# are decided in the Muse app / phone notification / official
+# WhatsApp only; this state exists so the worker flow can send
+# each approval exactly once and later find the message to edit.
+#
+# The mapping lives in runtime/approvals-mirror.json and maps
+# approval_id -> {chat_id, message_id, kind, target,
+# requested_at, status, first_seen, last_checked, resolved_at}.
+# Only minimal display fields are stored (action kind, target at
+# domain/name level, times) — never credentials, codes, message
+# bodies, or payment details. Every read-modify-write runs under
+# the mirror flock (the stop-marker pattern): two overlapping
+# watcher cycles must never both decide an approval is new.
+APPROVALS_MIRROR_FILE = "approvals-mirror.json"
+APPROVALS_MIRROR_LOCK_FILE = "approvals-mirror.lock"
+MIRROR_STATUSES = ("pending", "allowed", "denied", "expired",
+                   "unknown")
+MIRROR_RESOLVED_RETENTION_SECS = 7 * 24 * 3600  # resolved items
+# are pruned a week after resolution; the full history lives in
+# Muse's own Approvals History, this file is only a send/edit
+# map and must not grow without bound.
+MIRROR_ORPHAN_MAX_AGE_SECS = 300  # N2: a claim-first record
+# older than this with no message id never completed its send;
+# the sweep drops it so a later cycle can retry the approval
+# instead of answering already_mirrored forever.
+MIRROR_SWEEP_MIN_AGE_SECS = 60  # A sweep must never drop a
+# claim younger than this: a notification send takes at most
+# the 30-second HTTP timeout, so a claim under a minute old
+# may still be in flight — an accidental --max-age-secs 0
+# cannot sweep fresh claims.
+MIRROR_FIELD_LIMITS = {"kind": 40, "target": 120, "time": 20}
+MIRROR_MAX_EDIT_FAILURES = 3  # N4: a mirror message whose
+# edit fails on every cycle is resolved without an edit
+# after this many attempts, so a deleted or uneditable
+# message never keeps its item pending forever.
+MIRROR_MIN_EDIT_FAILURE_WINDOW_SECS = 3600  # N4: the three
+# failures must also span at least this long since the
+# first one — three rapid failures are a short Telegram
+# outage, not a dead message, and must not resolve the
+# item with a stale "pending" message left behind.
+
+
+def sanitize_mirror_field(value, max_len):
+    """Collapse a free-form mirror field to one safe line
+    (N3): control and format characters are dropped — a
+    bidi override (U+202E) or zero-width character left in
+    place could visually forge the target in the owner's
+    notification — any run of whitespace (including
+    newlines) becomes a single space, and the result is
+    capped at max_len characters. A newline in
+    kind/target/time used to forge a fake line such as
+    "Status: ..." inside the notification, and a
+    5000-character value pushed the fixed notice out of the
+    message. Returns None for None; other values are
+    stringified."""
+    if value is None:
+        return None
+    # Whitespace first: a newline becomes the single space
+    # separating the words it joined, instead of vanishing
+    # and gluing them together.
+    text = " ".join(str(value).split())
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cc", "Cf"))
+    return text[:max_len]
+
+
+def approvals_mirror_path(runtime_dir):
+    return os.path.join(runtime_dir, APPROVALS_MIRROR_FILE)
+
+
+def approvals_mirror_lock(runtime_dir):
+    return _StopMarkerLock(runtime_dir, APPROVALS_MIRROR_LOCK_FILE)
+
+
+def load_approvals_mirror(runtime_dir):
+    """The mirror mapping as {"items": {...}}. A missing or
+    corrupt file reads as an empty mapping (fail open: the next
+    cycle simply re-mirrors what is still pending). Malformed
+    items are dropped rather than crashing a cycle."""
+    if not runtime_dir:
+        return {"items": {}}
+    data = load_json_file(approvals_mirror_path(runtime_dir))
+    if not isinstance(data, dict):
+        return {"items": {}}
+    raw = data.get("items")
+    if not isinstance(raw, dict):
+        return {"items": {}}
+    items = {}
+    for approval_id, item in raw.items():
+        if isinstance(approval_id, str) and approval_id \
+                and isinstance(item, dict):
+            items[approval_id] = item
+    return {"items": items}
+
+
+def _mirror_prune(items, now):
+    """Drop resolved items whose resolution is older than the
+    retention window. Pending items are never pruned. Returns
+    the number removed. Runs inside the mirror lock."""
+    removed = 0
+    for approval_id in list(items):
+        item = items[approval_id]
+        if item.get("status") == "pending":
+            continue
+        resolved_at = parse_timestamp(item.get("resolved_at"))
+        if resolved_at is None:
+            resolved_at = parse_timestamp(item.get("last_checked"))
+        if resolved_at is not None \
+                and now - resolved_at > MIRROR_RESOLVED_RETENTION_SECS:
+            del items[approval_id]
+            removed += 1
+    return removed
+
+
+def mirror_record_pending(runtime_dir, approval_id, chat_id,
+                          message_id, kind, target, requested_at,
+                          now=None):
+    """Record one pending approval in the mirror, idempotently.
+
+    Returns (item, created): when the approval_id is already
+    mapped, the existing item comes back with created=False and
+    nothing is written — a second watcher cycle (or an overlap
+    of two) can never produce a second message for the same
+    approval. message_id may be None for the claim-first flow
+    (record, then send, then mirror_set_message_id); an item
+    whose send never completed is discarded by the caller with
+    mirror_discard."""
+    if not isinstance(approval_id, str) or not approval_id:
+        raise ValueError("mirror record refused: bad approval_id")
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        existing = items.get(approval_id)
+        if existing is not None:
+            return dict(existing), False
+        item = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "kind": sanitize_mirror_field(
+                kind, MIRROR_FIELD_LIMITS["kind"]),
+            "target": sanitize_mirror_field(
+                target, MIRROR_FIELD_LIMITS["target"]),
+            "requested_at": requested_at,
+            "status": "pending",
+            "first_seen": current,
+            "last_checked": current,
+            "resolved_at": None,
+        }
+        items[approval_id] = item
+        _mirror_prune(items, current)
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return dict(item), True
+
+
+def mirror_get(runtime_dir, approval_id):
+    """One mirror item by approval_id (a copy), or None."""
+    item = load_approvals_mirror(runtime_dir)["items"].get(
+        approval_id)
+    return dict(item) if isinstance(item, dict) else None
+
+
+def mirror_pending_items(runtime_dir):
+    """All mirror items still marked pending, as a list of
+    dicts each carrying its approval_id. These are the items a
+    watcher cycle must reconcile against permissions.history."""
+    result = []
+    for approval_id, item in load_approvals_mirror(
+            runtime_dir)["items"].items():
+        if item.get("status") == "pending":
+            entry = dict(item)
+            entry["approval_id"] = approval_id
+            result.append(entry)
+    return result
+
+
+def mirror_set_message_id(runtime_dir, approval_id, message_id,
+                          now=None):
+    """Fill in the message id of a claim-first mirror record
+    once its notification send returns. Returns the updated
+    item, or None when the record is gone (discarded meanwhile)
+    or already carries a different message id — the mapping is
+    written once and never silently re-pointed."""
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict):
+            return None
+        if item.get("message_id") is not None:
+            return dict(item) if item.get("message_id") == message_id \
+                else None
+        item = dict(item)
+        item["message_id"] = message_id
+        item["last_checked"] = current
+        items[approval_id] = item
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return dict(item)
+
+
+def mirror_discard(runtime_dir, approval_id):
+    """Remove a claim-first record whose notification send
+    failed before any message existed, so a later cycle can
+    retry the approval from scratch. Only a pending record
+    with no message id can be discarded; returns True when a
+    record was removed."""
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict) \
+                or item.get("status") != "pending" \
+                or item.get("message_id") is not None:
+            return False
+        del items[approval_id]
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return True
+
+
+def mirror_note_checked(runtime_dir, approval_id, now=None):
+    """Stamp last_checked on a still-pending item (the watcher
+    verified it is still waiting). Returns the item, or None
+    when it is gone or no longer pending."""
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict) \
+                or item.get("status") != "pending":
+            return None
+        item = dict(item)
+        item["last_checked"] = current
+        items[approval_id] = item
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return dict(item)
+
+
+def mirror_note_edit_failed(runtime_dir, approval_id, now=None):
+    """Record one failed edit attempt for a still-pending
+    mirror item (N4): the message may be deleted or
+    uneditable, and an edit that fails on every cycle must
+    not keep the item pending forever. Returns the new
+    consecutive failure count, or None when the item is
+    gone or no longer pending. The first failure's time is
+    recorded too (edit_first_failed_at): resolving without
+    an edit also requires the failures to span
+    MIRROR_MIN_EDIT_FAILURE_WINDOW_SECS, so a short outage
+    cannot resolve an item on three rapid failures. An item
+    that somehow already has failures but no first-failure
+    time (pre-fix state) starts its window at this
+    failure."""
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict) \
+                or item.get("status") != "pending":
+            return None
+        item = dict(item)
+        failures = item.get("edit_failures")
+        failures = failures + 1 \
+            if isinstance(failures, int) \
+            and not isinstance(failures, bool) else 1
+        item["edit_failures"] = failures
+        first_failed = item.get("edit_first_failed_at")
+        if not isinstance(first_failed, (int, float)) \
+                or isinstance(first_failed, bool):
+            item["edit_first_failed_at"] = current
+        item["last_checked"] = current
+        items[approval_id] = item
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return failures
+
+
+def mirror_mark_needs_reconcile(runtime_dir, approval_id,
+                                now=None):
+    """Flag a resolved mirror item whose message does not
+    show its stored outcome: the loser's re-edit to the
+    winning status failed, so the message still shows the
+    loser's text (or the stale pending text). A later cycle
+    retries the edit through mirror_resolve. Returns the
+    updated item, or None when the item is unknown or
+    still pending — only resolved items can need a
+    reconcile."""
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict) \
+                or item.get("status") == "pending":
+            return None
+        item = dict(item)
+        item["needs_reconcile"] = True
+        item["last_checked"] = current
+        items[approval_id] = item
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return dict(item)
+
+
+def mirror_clear_needs_reconcile(runtime_dir, approval_id,
+                                 now=None):
+    """Clear the reconcile flag after the message was
+    re-edited to the stored outcome. Returns the updated
+    item, or None when the item is unknown or the flag was
+    not set."""
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict) \
+                or not item.get("needs_reconcile"):
+            return None
+        item = dict(item)
+        del item["needs_reconcile"]
+        item["last_checked"] = current
+        items[approval_id] = item
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return dict(item)
+
+
+def mirror_mark_resolved(runtime_dir, approval_id, status,
+                         time_text=None, now=None):
+    """Transition one pending mirror item to its final status
+    (allowed/denied/expired/unknown). Returns the updated item,
+    or None when the item is unknown or already resolved — a
+    resolution is recorded exactly once, and an outcome is
+    never guessed into a second transition. The decision time
+    text is stored on the item (N1): a concurrent resolve
+    that loses the race re-edits the message to the winning
+    status, and it needs the winner's time to reproduce the
+    winner's text exactly."""
+    if status not in MIRROR_STATUSES or status == "pending":
+        raise ValueError(
+            "mirror resolve refused: bad status %r" % (status,))
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        item = items.get(approval_id)
+        if not isinstance(item, dict) \
+                or item.get("status") != "pending":
+            return None
+        item = dict(item)
+        item["status"] = status
+        item["decision_time_text"] = time_text
+        item["resolved_at"] = current
+        item["last_checked"] = current
+        items[approval_id] = item
+        _mirror_prune(items, current)
+        atomic_write_json(approvals_mirror_path(runtime_dir),
+                          {"items": items})
+        return dict(item)
+
+
+def prune_approvals_mirror(runtime_dir, now=None):
+    """Prune resolved items past the retention window.
+    Returns the number removed."""
+    current = time.time() if now is None else float(now)
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        removed = _mirror_prune(items, current)
+        if removed:
+            atomic_write_json(approvals_mirror_path(runtime_dir),
+                              {"items": items})
+        return removed
+
+
+def mirror_sweep_orphans(runtime_dir, max_age_secs=None,
+                         now=None):
+    """Drop claim-first records that never got a message id
+    and are older than max_age_secs (default
+    MIRROR_ORPHAN_MAX_AGE_SECS): their notification send
+    never completed, so no message exists to edit — without
+    the sweep, mirror_notify would answer already_mirrored
+    for them forever and mirror_resolve would report
+    updated: True after zero edits. Returns the swept
+    approval ids (oldest first). Only pending records with
+    no message id are swept; messaged and resolved items
+    are never touched."""
+    max_age = MIRROR_ORPHAN_MAX_AGE_SECS \
+        if max_age_secs is None else float(max_age_secs)
+    # A floor, not just a default: an accidental 0 (or any
+    # value under a minute) must not sweep claims that may
+    # still be in flight.
+    max_age = max(max_age, MIRROR_SWEEP_MIN_AGE_SECS)
+    current = time.time() if now is None else float(now)
+    swept = []
+    with approvals_mirror_lock(runtime_dir):
+        data = load_approvals_mirror(runtime_dir)
+        items = data["items"]
+        for approval_id in sorted(items):
+            item = items[approval_id]
+            if not isinstance(item, dict) \
+                    or item.get("status") != "pending" \
+                    or item.get("message_id") is not None:
+                continue
+            first_seen = parse_timestamp(item.get("first_seen"))
+            if first_seen is None \
+                    or current - first_seen <= max_age:
+                continue
+            del items[approval_id]
+            swept.append(approval_id)
+        if swept:
+            atomic_write_json(approvals_mirror_path(runtime_dir),
+                              {"items": items})
+        return swept
 
 
 # --- Version ------------------------------------------------------------
@@ -514,6 +1178,13 @@ def classify(update, owner_id, allow_groups=False):
     date = msg.get("date", 0)
     base = {"update_id": uid, "message_id": message_id, "date": date,
             "chat_id": chat_id, "chat_type": chat_type}
+    # An album the owner sends arrives as several messages that
+    # share one media_group_id. Carry it so the scan can merge
+    # the items into ONE wake entry (one answer for the whole
+    # album) instead of waking once per item.
+    media_group_id = msg.get("media_group_id")
+    if isinstance(media_group_id, str) and media_group_id:
+        base["media_group_id"] = media_group_id
     forwarded = any(key in msg for key in (
         "forward_origin", "forward_from", "forward_from_chat",
         "forward_sender_name", "forward_date", "forward_signature"))
@@ -842,6 +1513,244 @@ def split_text(text, limit=MAX_MESSAGE_CHARS):
     if rest:
         chunks.append(rest)
     return chunks
+
+
+MIN_PART_BYTES = 1024 * 1024  # 1 MB: smaller parts are never useful
+MAX_SPLIT_PARTS = 200         # and would litter the outbox
+
+
+def balanced_chunks(items, max_size):
+    """Split a sequence into the fewest possible groups of at
+    most max_size, with group sizes differing by at most one
+    (round-2 review N1): 11 items in groups of at most 10 come
+    out as [6, 5], never [10, 1] — a media group needs at
+    least 2 items, so a lone remainder must borrow from its
+    neighbour instead of standing alone. Returns a list of
+    lists; an empty input returns []."""
+    items = list(items)
+    if not items:
+        return []
+    if not isinstance(max_size, int) or isinstance(max_size, bool) \
+            or max_size < 2:
+        raise ValueError("balanced_chunks refused: max_size must "
+                         "be an int >= 2")
+    count = -(-len(items) // max_size)  # number of groups
+    base, extra = divmod(len(items), count)
+    groups = []
+    index = 0
+    for group_index in range(count):
+        size = base + (1 if group_index < extra else 0)
+        groups.append(items[index:index + size])
+        index += size
+    return groups
+
+
+def _balanced_index_groups(count, group_count):
+    """Indices 0..count-1 split sequentially into group_count
+    groups whose sizes differ by at most one."""
+    base, extra = divmod(count, group_count)
+    groups = []
+    index = 0
+    for group_index in range(group_count):
+        size = base + (1 if group_index < extra else 0)
+        groups.append(list(range(index, index + size)))
+        index += size
+    return groups
+
+
+def album_group_plan(sizes, max_items, max_bytes):
+    """Plan media groups for items of the given byte sizes:
+    a list of index lists, every group holding 2..max_items
+    items AND at most max_bytes in total (round-3 review
+    BL-1 — grouping by count alone let a group of ten 50 MB
+    parts sail past the per-group cap, and grouping by bytes
+    alone could strand a singleton, which Telegram refuses).
+
+    Strategy: the fewest groups the item cap allows, grown
+    one group at a time (balanced sequential distribution)
+    until every group also fits the byte cap; for skewed
+    sizes a greedy byte packing with singleton repair is the
+    fallback. Raises ValueError when no valid grouping
+    exists (one item over the byte cap, or sizes that cannot
+    be packed without a singleton, e.g. three 50 MB files
+    under a 100 MB cap) — the caller must split the largest
+    files smaller; nothing is sent on a guess."""
+    sizes = [int(s) for s in sizes]
+    if not isinstance(max_items, int) or max_items < 2:
+        raise ValueError("album_group_plan refused: max_items "
+                         "must be an int >= 2")
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("album_group_plan refused: max_bytes "
+                         "must be a positive int")
+    for size in sizes:
+        if size > max_bytes:
+            raise ValueError(
+                "album_group_plan refused: one item of %d bytes "
+                "exceeds the %d byte group cap; split it first"
+                % (size, max_bytes))
+    count = len(sizes)
+    if count == 0:
+        return []
+    if count == 1:
+        raise ValueError(
+            "album_group_plan refused: a media group needs at "
+            "least 2 items, got 1")
+
+    def _fits(groups):
+        return all(
+            sum(sizes[i] for i in group) <= max_bytes
+            for group in groups)
+
+    min_groups = -(-count // max_items)
+    max_groups = count // 2
+    for group_count in range(min_groups, max_groups + 1):
+        groups = _balanced_index_groups(count, group_count)
+        if _fits(groups):
+            return groups
+    # Greedy byte packing for skewed sizes, then repair any
+    # singleton group (merge into a neighbour, or borrow a
+    # neighbour's edge item) — a lone item is not a group.
+    groups = []
+    current = []
+    current_bytes = 0
+    for index, size in enumerate(sizes):
+        if current and (len(current) >= max_items
+                        or current_bytes + size > max_bytes):
+            groups.append(current)
+            current = []
+            current_bytes = 0
+        current.append(index)
+        current_bytes += size
+    if current:
+        groups.append(current)
+
+    def _bytes(group):
+        return sum(sizes[i] for i in group)
+
+    changed = True
+    while changed:
+        changed = False
+        for pos, group in enumerate(groups):
+            if len(group) != 1 or len(groups) == 1:
+                continue
+            lone = group[0]
+            lone_size = sizes[lone]
+            merged = False
+            for neighbour in (pos - 1, pos + 1):
+                if not 0 <= neighbour < len(groups):
+                    continue
+                other = groups[neighbour]
+                if len(other) < max_items \
+                        and _bytes(other) + lone_size <= max_bytes:
+                    if neighbour < pos:
+                        other.append(lone)
+                    else:
+                        other.insert(0, lone)
+                    del groups[pos]
+                    merged = True
+                    break
+            if merged:
+                changed = True
+                break
+            for neighbour in (pos - 1, pos + 1):
+                if not 0 <= neighbour < len(groups):
+                    continue
+                other = groups[neighbour]
+                if len(other) < 3:
+                    continue
+                moved = other[-1] if neighbour < pos else other[0]
+                if sizes[moved] + lone_size > max_bytes:
+                    continue
+                if neighbour < pos:
+                    other.pop()
+                    group.insert(0, moved)
+                else:
+                    other.pop(0)
+                    group.append(moved)
+                changed = True
+                break
+    if any(len(group) < 2 for group in groups) \
+            or not _fits(groups):
+        raise ValueError(
+            "album_group_plan refused: these %d files cannot be "
+            "packed into media groups of 2-%d items and at "
+            "most %d bytes each; split the largest files "
+            "smaller" % (count, max_items, max_bytes))
+    return groups
+
+
+def split_file_parts(path, part_bytes, out_dir=None):
+    """Split a file into numbered part files and return their
+    paths, in order. Parts are named '<name>.part1', '<name>.part2',
+    ... next to the source (or in out_dir). Joining the parts in
+    order reproduces the source byte for byte. This is the
+    bridge-side split for files over Telegram's per-document
+    cap: the worker sends the parts as ONE album (send_album)
+    instead of one message per part (multi-message audit
+    item 1).
+
+    Sanity guards (round-2 review N4): the part size has a
+    floor (MIN_PART_BYTES) — a tiny part size would litter the
+    outbox with thousands of files; the part count is capped
+    (MAX_SPLIT_PARTS); and any part files left over from an
+    earlier split of the same source are removed BEFORE the
+    new split, so a re-split with fewer parts never leaves
+    stale higher-numbered parts behind to be sent by mistake.
+    Raises ValueError for a bad part size, an over-cap part
+    count, or a missing/non-regular source."""
+    if not isinstance(part_bytes, int) or isinstance(part_bytes, bool) \
+            or part_bytes <= 0:
+        raise ValueError("split_file_parts refused: part size must "
+                         "be a positive int")
+    if part_bytes < MIN_PART_BYTES:
+        raise ValueError(
+            "split_file_parts refused: part size %d is below the "
+            "%d byte minimum (a smaller size would create an "
+            "absurd number of part files)"
+            % (part_bytes, MIN_PART_BYTES))
+    if not os.path.isfile(path):
+        raise ValueError(
+            "split_file_parts refused: %r is not a regular file" % path)
+    size = os.path.getsize(path)
+    part_count = max(1, -(-size // part_bytes))
+    if part_count > MAX_SPLIT_PARTS:
+        raise ValueError(
+            "split_file_parts refused: %d bytes at %d bytes per "
+            "part would make %d parts, over the %d part cap; "
+            "use a larger part size"
+            % (size, part_bytes, part_count, MAX_SPLIT_PARTS))
+    out_dir = out_dir or os.path.dirname(os.path.abspath(path))
+    os.makedirs(out_dir, exist_ok=True)
+    base = os.path.basename(path)
+    # Remove stale parts from an earlier split of this source
+    # (any '<base>.part<N>' file) before writing the new set.
+    prefix = base + ".part"
+    for name in os.listdir(out_dir):
+        suffix = name[len(prefix):] if name.startswith(prefix) else ""
+        if suffix.isdigit():
+            try:
+                os.unlink(os.path.join(out_dir, name))
+            except OSError:
+                pass
+    parts = []
+    index = 0
+    with open(path, "rb") as src:
+        while True:
+            chunk = src.read(part_bytes)
+            if not chunk:
+                break
+            index += 1
+            part_path = os.path.join(out_dir, "%s.part%d" % (base, index))
+            with open(part_path, "wb") as out:
+                out.write(chunk)
+            parts.append(part_path)
+    if not parts:
+        # An empty source still yields one (empty) part, so the
+        # caller always has something concrete to send/report.
+        part_path = os.path.join(out_dir, "%s.part1" % base)
+        open(part_path, "wb").close()
+        parts.append(part_path)
+    return parts
 
 
 def parse_retry_after_body(body):

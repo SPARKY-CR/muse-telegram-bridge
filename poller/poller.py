@@ -988,6 +988,64 @@ def _unhandled_inbox_keys(inbox_path, handled, chat_id, stop_key,
     return keys
 
 
+def _album_group_keys(inbox_path, chat_id, allow_groups=False):
+    """Map every album item's handled key to the full set of
+    keys in its media group, read from the inbox.
+
+    The poller must KNOW the group (round-2 review B3): a
+    /stop that lands on one album item — usually the last
+    sibling, the one that looks "current" — has to cancel the
+    WHOLE album, or the primary's answer still goes out."""
+    groups = {}
+    by_key = {}
+    for raw in bridge_common.read_inbox_lines(inbox_path):
+        line = bridge_common.decode_inbox_line(raw).strip()
+        if not line:
+            continue
+        try:
+            upd = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        kind, other = bridge_common.classify(
+            upd, chat_id, allow_groups=allow_groups)
+        if kind is None:
+            continue
+        mgid = other.get("media_group_id")
+        key = _payload_key(other)
+        if not key or not isinstance(mgid, str) or not mgid:
+            continue
+        group_id = (other.get("chat_id") or chat_id, mgid)
+        groups.setdefault(group_id, set()).add(key)
+        by_key[key] = group_id
+    return {key: groups[gid] for key, gid in by_key.items()}
+
+
+def _album_key_group_ids(inbox_path, chat_id, allow_groups=False):
+    """Map every album item's handled key to its raw
+    media_group_id, read from the inbox (the companion of
+    _album_group_keys). The stop marker records these ids so
+    the scan can skip a sibling that arrives only AFTER the
+    stop, by group (round-3 review, item 1)."""
+    by_key = {}
+    for raw in bridge_common.read_inbox_lines(inbox_path):
+        line = bridge_common.decode_inbox_line(raw).strip()
+        if not line:
+            continue
+        try:
+            upd = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        kind, other = bridge_common.classify(
+            upd, chat_id, allow_groups=allow_groups)
+        if kind is None:
+            continue
+        mgid = other.get("media_group_id")
+        key = _payload_key(other)
+        if key and isinstance(mgid, str) and mgid:
+            by_key[key] = mgid
+    return by_key
+
+
 def handle_stop_command(runtime_dir, inbox_path, handled_path,
                         chat_id, payload, allow_groups=False,
                         log_path=None):
@@ -1054,8 +1112,35 @@ def handle_stop_command(runtime_dir, inbox_path, handled_path,
                     queued, key=lambda k: _key_message_id(k) or 0)]
         scope = "current"
 
+    if stopped:
+        # Album expansion (round-2 review B3): if any stopped
+        # key is one item of an inbound album, the whole group
+        # is stopped and handled — the scan wakes an album as
+        # ONE turn (its primary), so stopping only the sibling
+        # the owner happened to target would let the primary's
+        # answer through.
+        group_map = _album_group_keys(
+            inbox_path, chat_id, allow_groups=allow_groups)
+        expanded = set(stopped)
+        for key in stopped:
+            expanded |= group_map.get(key, set())
+        expanded.discard(stop_key)
+        stopped = sorted(expanded,
+                         key=lambda k: _key_message_id(k) or 0)
+
+    # Record the media groups the stopped keys belong to
+    # (item 1): a sibling arriving after this stop carries a
+    # fresh key, but its group id is now in the marker and
+    # the scan skips the whole group.
+    group_ids = []
+    if stopped:
+        key_group_ids = _album_key_group_ids(
+            inbox_path, chat_id, allow_groups=allow_groups)
+        group_ids = sorted({key_group_ids[key] for key in stopped
+                            if key in key_group_ids})
     bridge_common.write_stop_marker(
-        runtime_dir, scope, chat_id, stop_mid, stopped)
+        runtime_dir, scope, chat_id, stop_mid, stopped,
+        media_group_ids=group_ids)
     for key in stopped:
         try:
             bridge_common.append_handled(handled_path, key)
@@ -1085,8 +1170,10 @@ def _send_control_reply(chat_id, reply_to, text, log_path,
             "reply_to_message_id": reply_to,
             "allow_sending_without_reply": True,
         }, timeout=10)
+        return True
     except Exception as exc:  # noqa: BLE001 - best-effort notice
         log_line(log_path, f"{fail_label} failed: {exc}")
+        return False
 
 
 def _stop_notice_text(stopped, runtime_dir=None):
@@ -1103,9 +1190,37 @@ def _send_stop_notice(chat_id, stop_message_id, log_path,
     """Best-effort stop notice for a stop command, in the active
     language, sent by the poller itself (the stop turn never
     reaches the worker)."""
+    # Exactly ONE stop notice per cancelled turn (multi-message
+    # audit item 5), race-free (round-2 review B2): the keys
+    # are CLAIMED under the stop lock before sending — if the
+    # delivery path already claimed every key, this send is
+    # skipped; a failed send releases the claim so the notice
+    # is not lost. (For a no-op stop there are no keys and the
+    # nothing-to-stop notice always goes out.)
+    claimed = list(stopped or [])
+    claim_taken = False
+    if stopped and runtime_dir:
+        try:
+            claimed = bridge_common.claim_stop_notice(
+                runtime_dir, stopped)
+            claim_taken = True
+        except Exception:  # noqa: BLE001 - dedupe never blocks
+            claimed = list(stopped)
+        if not claimed:
+            return
     text = _stop_notice_text(stopped, runtime_dir=runtime_dir)
-    _send_control_reply(chat_id, stop_message_id, text, log_path,
-                        fail_label="stop notice")
+    sent = _send_control_reply(chat_id, stop_message_id, text,
+                               log_path, fail_label="stop notice")
+    if not sent and claimed and runtime_dir and claim_taken:
+        # Release only a claim this call actually took
+        # (round-3 review, item 4): when the claim itself
+        # raised, the keys may belong to the other sender's
+        # claim, and releasing them would free a notice that
+        # is not ours to free.
+        try:
+            bridge_common.release_stop_notice(runtime_dir, claimed)
+        except Exception:  # noqa: BLE001 - dedupe best-effort
+            pass
 
 
 def _mark_handled_quietly(handled_path, key):
@@ -1366,6 +1481,33 @@ def signal_target(payload, owner_chat_id):
     return chat_id, message_id
 
 
+def album_signal_once(seen_groups, chat_id, payload):
+    """True when a payload should get the claim-time signal
+    (receipt, typing keeper, stuck watchdog).
+
+    An inbound album is ONE turn (round-2 review B3): only
+    its first item signals; the siblings share that keeper
+    and watchdog, instead of spawning one pair per item (and
+    leaving sibling watchdog hints nobody deletes). Payloads
+    without a media_group_id always signal. `seen_groups` is
+    the caller's set of (chat_id, media_group_id) already
+    signalled; it is updated in place and trimmed when it
+    grows past 500 entries."""
+    if not isinstance(payload, dict):
+        return True
+    mgid = payload.get("media_group_id")
+    if not isinstance(mgid, str) or not mgid:
+        return True
+    group_key = (chat_id, mgid)
+    if group_key in seen_groups:
+        return False
+    seen_groups.add(group_key)
+    if len(seen_groups) > 500:
+        seen_groups.clear()
+        seen_groups.add(group_key)
+    return True
+
+
 def _pin_bridge_dir(runtime_dir):
     """Pin BRIDGE_DIR to the resolved runtime dir. The
     transport layer (bin/telegram.py) resolves its runtime from
@@ -1504,11 +1646,13 @@ def main():
     backoff = 5
     cycles_since_maintenance = 0
     last_maintenance = time.time()
+    signalled_album_groups = set()
     try:
         _run_loop(args, config_path, state_path, inbox_path, log_path,
                   runtime_dir, seen_path, heartbeat_path, handled_path,
                   chat_id, offset, heartbeat, backoff,
-                  cycles_since_maintenance, last_maintenance)
+                  cycles_since_maintenance, last_maintenance,
+                  signalled_album_groups)
     except SystemExit:
         # Raised by the signal handler while blocked in a poll:
         # a clean, fast shutdown, not an error.
@@ -1521,9 +1665,12 @@ def main():
 def _run_loop(args, config_path, state_path, inbox_path, log_path,
               runtime_dir, seen_path, heartbeat_path, handled_path,
               chat_id, offset, heartbeat, backoff,
-              cycles_since_maintenance, last_maintenance):
+              cycles_since_maintenance, last_maintenance,
+              signalled_album_groups=None):
     """The poll loop, split out of main() so the signal handler's
     SystemExit can end it cleanly."""
+    if signalled_album_groups is None:
+        signalled_album_groups = set()
     grace = args.progress_grace_secs
     last_update_at = state_last_update_at(state_path, time.time())
     silence_drop_done = False
@@ -1714,6 +1861,10 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                     continue
                 target = signal_target(payload, chat_id)
                 if target is not None:
+                    if not album_signal_once(
+                            signalled_album_groups, target[0],
+                            payload):
+                        continue
                     with_ph = (payload.get("kind") == "message"
                                and payload.get("turn_class") == "typed")
                     signal_async(target[0], target[1], runtime_dir,

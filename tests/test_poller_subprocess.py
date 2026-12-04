@@ -138,12 +138,64 @@ class PollerSubprocessCase(unittest.TestCase):
             json.dump({"offset": 0}, f)
         open(self.inbox, "w").close()
         self.proc = None
+        self._late_write = False
 
     def tearDown(self):
         if self.proc is not None and self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
-        self.tmp.cleanup()
+        self._cleanup_tmpdir()
+
+    def _dir_snapshot(self):
+        snap = {}
+        for root, _dirs, files in os.walk(self.tmp.name):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    snap[path] = os.stat(path).st_mtime_ns
+                except OSError:
+                    pass
+        return snap
+
+    def _wait_for_quiet(self, timeout=5, settle=0.3):
+        """True once no file under the temp dir changed for
+        one settle window. The poller spawns its
+        keeper/watchdog detached (start_new_session=True),
+        so killing the poller leaves them alive — a slow
+        child can still be writing its signal line when
+        tearDown runs."""
+        deadline = time.time() + timeout
+        previous = self._dir_snapshot()
+        while time.time() < deadline:
+            time.sleep(settle)
+            current = self._dir_snapshot()
+            if current == previous:
+                return True
+            previous = current
+        return False
+
+    def _cleanup_tmpdir(self):
+        # A file created between rmtree's listing and its
+        # rmdir fails the cleanup with "Directory not empty"
+        # (seen 4/4 in a loaded sandbox, where the detached
+        # stub children were still starting). Wait for the
+        # dir to go quiet first when a poller ran, then retry
+        # the removal instead of failing tearDown for a race
+        # the test did not cause. The last attempt is allowed
+        # to raise: a genuinely undeletable dir must still
+        # fail loudly.
+        if self.proc is not None or self._late_write:
+            self._wait_for_quiet()
+        last_error = None
+        for _ in range(5):
+            try:
+                self.tmp.cleanup()
+                return
+            except OSError as exc:
+                last_error = exc
+                time.sleep(0.2)
+        if last_error is not None:
+            raise last_error
 
     def _start(self, scenario=None, extra_args=None):
         with open(self.scenario, "w") as f:
@@ -335,6 +387,44 @@ class TestPollerSubprocess(PollerSubprocessCase):
                       self._log_text())
         with open(self.state) as f:
             self.assertEqual(json.load(f)["offset"], 4)
+
+    def test_teardown_survives_late_child_write(self):
+        # A detached child still writing after the test
+        # method returns must not fail tearDown with
+        # "Directory not empty": the cleanup waits for the
+        # dir to go quiet, then retries. The child writes
+        # once at once (the test waits for that write, so
+        # ordering is deterministic) and again 0.25s later
+        # — inside tearDown's first settle window.
+        self._late_write = True
+        late = os.path.join(self.tmp.name, "late.txt")
+        subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys, time; "
+             "open(sys.argv[1], 'w').write('first'); "
+             "time.sleep(0.25); "
+             "open(sys.argv[1], 'a').write('second')",
+             late])
+        self.assertTrue(self._wait_for(
+            lambda: os.path.exists(late), timeout=5))
+
+    def test_cleanup_retries_after_transient_failure(self):
+        # The retry half of the fix, deterministically: a
+        # one-off OSError ("Directory not empty") from the
+        # removal must not fail tearDown.
+        calls = []
+        real_cleanup = self.tmp.cleanup
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("Directory not empty")
+            return real_cleanup()
+
+        self.tmp.cleanup = flaky
+        self._cleanup_tmpdir()
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(os.path.exists(self.tmp.name))
 
     def test_unwritable_inbox_survives(self):
         # M3: an inbox that cannot be written must not kill the

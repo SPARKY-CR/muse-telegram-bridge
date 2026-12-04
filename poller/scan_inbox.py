@@ -86,9 +86,14 @@ Prints one JSON object to stdout:
 Every delivered entry also carries "locked"/"mode" (the
 effective settings, so the worker needs no settings_get), a
 typed private entry always carries "thinking_draft_id" (equal
-to its message_id by construction), and a lone plain typed
-private message whose draft is streaming (no fallback
-placeholder) carries "fast_lane": true. The stamp is a
+to its message_id by construction), and a wake whose entries
+are ALL plain typed private messages in one chat whose drafts
+are streaming (no fallback placeholder) carries
+"fast_lane": true on every entry — plus the explicit
+"prompt": "slim" — provided the wake is small enough for
+the slim prompt (at most FAST_LANE_MAX_ENTRIES entries and
+FAST_LANE_MAX_TEXT_CHARS chars of text in total; a longer
+split text takes the full path). The stamp is a
 per-wake decision stamped on a copy: it is never written
 into pending.json and never survives into a redelivery.
 Exits 0 on success, 1 on a fatal error (the hook then stays silent).
@@ -108,6 +113,40 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bridge_common  # noqa: E402
 
 DEFAULT_RETRY_AFTER = 600  # re-wake an unhandled message after 10 min
+
+# Fast-lane guard (round-5 follow-up): _fast_lane_eligible
+# checks the SHAPE of one entry, never its text — so one long
+# owner text, split by Telegram into up to 20 consecutive
+# 4096-char messages, would all stamp fast_lane and hand the
+# slim prompt a ~80 KB answer to write from memory. Cheap caps
+# on the wake as a whole: at most 5 entries and at most 12_000
+# chars of text in total (about three full Telegram messages).
+# A wake over either cap takes the full path, where long
+# answers belong. The caps are on the wake, not the entries:
+# each entry is still judged on its own shape.
+FAST_LANE_MAX_ENTRIES = 5
+FAST_LANE_MAX_TEXT_CHARS = 12000
+
+
+def _fast_lane_eligible(entry):
+    """One entry's fast-lane conditions (stage 2): a plain
+    typed message in the private chat whose thinking draft is
+    actually streaming. No command, no redelivery, no media
+    group, and no fallback placeholder (the poller had to send
+    a real placeholder for this turn — a draft failure, or a
+    group chat, where drafts do not exist): the fast-lane
+    reply sends a NEW message and finalizes the draft, so a
+    placeholder entry would leave that placeholder orphaned
+    next to the reply."""
+    return entry.get("kind") == "message" \
+        and entry.get("origin") == "typed_text" \
+        and entry.get("command_class") == "message" \
+        and entry.get("chat_type") == "private" \
+        and bool(entry.get("thinking_draft_id")) \
+        and "placeholder_message_id" not in entry \
+        and "media_group_items" not in entry \
+        and not entry.get("parsed_command") \
+        and not entry.get("redelivery")
 
 
 def _seen_state_from(path):
@@ -457,6 +496,222 @@ def _settings_locked(pending_path, settings_path=None):
     return _settings(pending_path, settings_path)[0]
 
 
+def _group_media_albums(new_messages, pending, chat_id):
+    """Merge one wake's album items into a single entry.
+
+    An album the owner sends arrives as several inbox updates
+    sharing one media_group_id; waking once per item gets the
+    owner several separate answers to what was one message
+    (multi-message audit item 6). Entries that share
+    (chat_id, media_group_id) merge into the first: it gains
+    media_group_items (every item's message_id/kind/file_id/
+    caption), media_group_keys (every item's handled key, so
+    the worker acks and marks each one) and media_group_count.
+    The siblings leave new_messages, and their pending entries
+    are flagged grouped_into the primary so they are never
+    re-woken alone and leave pending when the primary is
+    handled. Mutates new_messages and pending in place."""
+    def _item(member):
+        item = {"message_id": member.get("message_id"),
+                "kind": member.get("kind"),
+                "file_id": member.get("file_id", "")}
+        for extra in ("caption", "file_name", "mime_type"):
+            if member.get(extra):
+                item[extra] = member[extra]
+        return item
+
+    def _expand(member, items, keys, seen):
+        """Add a member's items to a merged group: a member
+        that already CARRIES a recorded group (a redelivered
+        primary) contributes its recorded items, not just
+        itself — rebuilding from the members alone silently
+        dropped the items of the earlier scans (round-3
+        review BL-2a)."""
+        existing_items = member.get("media_group_items")
+        existing_keys = member.get("media_group_keys")
+        if isinstance(existing_items, list) and existing_items:
+            for pos, item in enumerate(existing_items):
+                key = None
+                if isinstance(existing_keys, list) \
+                        and pos < len(existing_keys):
+                    key = existing_keys[pos]
+                if key is None and isinstance(item, dict) \
+                        and item.get("message_id") is not None:
+                    key = "%s:%s" % (
+                        _payload_chat_id(chat_id, member),
+                        item["message_id"])
+                if key is not None and key not in seen:
+                    seen.add(key)
+                    items.append(item)
+                    keys.append(key)
+        own = handled_key(chat_id, member)
+        if own not in seen:
+            seen.add(own)
+            items.append(_item(member))
+            keys.append(own)
+
+    groups = {}
+    for payload in new_messages:
+        mgid = payload.get("media_group_id")
+        if isinstance(mgid, str) and mgid:
+            groups.setdefault(
+                (payload.get("chat_id"), mgid), []).append(payload)
+    sibling_ids = set()
+    new_uids = {m.get("update_id") for m in new_messages}
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        # Round-4 review B-2: two or more LATE items in one
+        # scan must not merge among themselves when their
+        # group already has a primary waiting in pending
+        # (woken in an earlier scan, not re-woken here):
+        # merging them here made a second album turn instead
+        # of an album-update wake. Leave them in
+        # new_messages; the cross-scan attach below folds ALL
+        # of them into ONE album-update wake for that primary.
+        mgid0 = members[0].get("media_group_id")
+        chat0 = members[0].get("chat_id")
+        has_pending_primary = False
+        for uid, entry in pending.items():
+            if uid in new_uids \
+                    or not isinstance(entry, dict) \
+                    or entry.get("grouped_into") is not None \
+                    or entry.get("dropped"):
+                continue
+            primary = _pending_payload(entry)
+            if primary is None \
+                    or primary.get("media_group_id") != mgid0 \
+                    or primary.get("chat_id") != chat0:
+                continue
+            has_pending_primary = True
+            break
+        if has_pending_primary:
+            continue
+        # Prefer the member that already carries the group (a
+        # redelivered primary) as the primary, and merge INTO
+        # its recorded lists (BL-2a).
+        primary = next(
+            (m for m in members
+             if m.get("media_group_items") or m.get("redelivery")),
+            members[0])
+        items = []
+        keys = []
+        seen = set()
+        _expand(primary, items, keys, seen)
+        for member in members:
+            if member is not primary:
+                _expand(member, items, keys, seen)
+        primary["media_group_items"] = items
+        primary["media_group_keys"] = keys
+        primary["media_group_count"] = len(items)
+        primary_key = handled_key(chat_id, primary)
+        # Keep the STORED pending payload in sync: the wake
+        # copy may be a redelivery dict, and a later scan reads
+        # the group back from pending — without the sync, the
+        # next redelivery would rebuild from the stale lists
+        # and lose the items that joined here.
+        stored_entry = pending.get(primary.get("update_id"))
+        if isinstance(stored_entry, dict):
+            stored = _pending_payload(stored_entry)
+            if stored is not None and stored is not primary:
+                stored["media_group_items"] = items
+                stored["media_group_keys"] = keys
+                stored["media_group_count"] = len(items)
+        for member in members:
+            if member is primary:
+                continue
+            sibling_ids.add(id(member))
+            uid = member.get("update_id")
+            entry = pending.get(uid)
+            if isinstance(entry, dict):
+                entry["grouped_into"] = primary.get("update_id")
+                entry["group_primary_key"] = primary_key
+    if sibling_ids:
+        new_messages[:] = [m for m in new_messages
+                           if id(m) not in sibling_ids]
+
+    # Cross-scan attach (round-2 review B3): an album item can
+    # arrive in a LATER scan than its siblings (the items
+    # straddle a scan boundary). Waking it alone would give
+    # the owner a second answer to the same album, so a lone
+    # new item whose group already has a primary waiting in
+    # pending is attached to that primary instead: the item
+    # joins the primary's recorded group (items/keys/count)
+    # and its pending entry is flagged grouped_into the
+    # primary.
+    #
+    # Round-3 review BL-2b: the primary in pending has ALWAYS
+    # been woken already — its first wake went out without
+    # this item, so a silent attach loses the item for good
+    # (it leaves pending with the primary's handling, unseen).
+    # The attach therefore ALSO emits one album-update wake
+    # per primary: a copy of the primary carrying the full
+    # updated group plus media_group_new_items — exactly what
+    # arrived late — so the worker provably receives it.
+    remaining = []
+    updates_by_primary = {}
+    for payload in new_messages:
+        mgid = payload.get("media_group_id")
+        attached = False
+        if isinstance(mgid, str) and mgid \
+                and not payload.get("media_group_items"):
+            for uid, entry in list(pending.items()):
+                if uid == payload.get("update_id") \
+                        or not isinstance(entry, dict) \
+                        or entry.get("dropped") \
+                        or entry.get("grouped_into") is not None:
+                    continue
+                primary = _pending_payload(entry)
+                if primary is None \
+                        or primary.get("media_group_id") != mgid \
+                        or primary.get("chat_id") \
+                        != payload.get("chat_id"):
+                    continue
+                if not primary.get("media_group_items"):
+                    primary["media_group_items"] = [_item(primary)]
+                    primary["media_group_keys"] = [
+                        handled_key(chat_id, primary)]
+                primary["media_group_items"].append(_item(payload))
+                primary["media_group_keys"].append(
+                    handled_key(chat_id, payload))
+                primary["media_group_count"] = len(
+                    primary["media_group_items"])
+                own = pending.get(payload.get("update_id"))
+                if isinstance(own, dict):
+                    own["grouped_into"] = primary.get("update_id")
+                    own["group_primary_key"] = handled_key(
+                        chat_id, primary)
+                update = updates_by_primary.get(id(primary))
+                if update is None:
+                    update = dict(primary)
+                    update["media_group_items"] = list(
+                        primary["media_group_items"])
+                    update["media_group_keys"] = list(
+                        primary["media_group_keys"])
+                    update["media_group_new_items"] = []
+                    update["media_group_new_keys"] = []
+                    update["media_group_update"] = True
+                    update.pop("fast_lane", None)
+                    update.pop("prompt", None)
+                    updates_by_primary[id(primary)] = update
+                update["media_group_new_items"].append(
+                    _item(payload))
+                update["media_group_new_keys"].append(
+                    handled_key(chat_id, payload))
+                update["media_group_items"] = list(
+                    primary["media_group_items"])
+                update["media_group_keys"] = list(
+                    primary["media_group_keys"])
+                update["media_group_count"] = len(
+                    primary["media_group_items"])
+                attached = True
+                break
+        if not attached:
+            remaining.append(payload)
+    remaining.extend(updates_by_primary.values())
+    new_messages[:] = remaining
+
+
 def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
          retry_after=DEFAULT_RETRY_AFTER, allow_groups=False,
          dry_run=False, ack_path=None, settings_path=None):
@@ -516,8 +771,28 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
     # The active bot language, read fresh on every scan (a
     # /language change is stamped onto the very next wake).
     language = bridge_common.current_language(_runtime_dir)
-    stopped_keys = bridge_common.stopped_key_set(
-        bridge_common.load_stop_marker(_runtime_dir))
+    _stop_marker = bridge_common.load_stop_marker(_runtime_dir)
+    stopped_keys = bridge_common.stopped_key_set(_stop_marker)
+    # Albums a stop already cancelled (round-3 review, item
+    # 1): a sibling arriving AFTER the stop has a key nobody
+    # recorded, but its media_group_id is in the marker, so
+    # it is skipped by group everywhere stopped keys are.
+    stopped_groups = bridge_common.stopped_media_group_ids(
+        _stop_marker)
+
+    # Primaries whose drop notice has been confirmed (the
+    # owner was told): their album siblings must leave with
+    # them (round-2 review N6) — a sibling flagged grouped_into
+    # a dropped primary is never re-woken and never handled
+    # itself, so without this it would sit in pending forever.
+    dropped_confirmed = set()
+    for uid, entry in pending.items():
+        if not isinstance(entry, dict) or not entry.get("dropped"):
+            continue
+        payload = _pending_payload(entry)
+        if payload is not None \
+                and drop_key(chat_id, payload, uid) in handled:
+            dropped_confirmed.add(uid)
 
     # Confirm pending messages the agent has handled since the
     # last scan; drop them so they are never re-woken. A dropped
@@ -532,12 +807,27 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
             continue
         if handled_key(chat_id, payload) in handled:
             del pending[uid]
+        elif entry.get("group_primary_key") in handled:
+            # An album sibling that rode the primary's single
+            # wake: the primary's handling covers the whole
+            # album, so the sibling leaves pending with it.
+            del pending[uid]
+        elif entry.get("grouped_into") in dropped_confirmed:
+            # Album sibling of a primary that was dropped and
+            # whose drop the owner has been told about: the
+            # album is finished either way, so the sibling
+            # leaves pending with its primary (N6).
+            del pending[uid]
         elif payload.get("gate_class") == "control":
             # Mechanical control commands are the poller's, not
             # the worker's: never (re-)woken, even if an older
             # scan already put one in pending.
             del pending[uid]
         elif handled_key(chat_id, payload) in stopped_keys:
+            del pending[uid]
+        elif payload.get("media_group_id") in stopped_groups:
+            # A parked item of an album the owner stopped:
+            # it leaves pending without ever waking.
             del pending[uid]
         elif (entry.get("dropped")
                 and drop_key(chat_id, payload, uid) in handled):
@@ -675,6 +965,14 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
                 max_seen = uid
             remember(uid)
             continue
+        if payload.get("media_group_id") in stopped_groups:
+            # A late sibling of an album cancelled by /stop:
+            # its own key was never recorded, but its group
+            # was — never wake it (round-3 review, item 1).
+            if uid > max_seen:
+                max_seen = uid
+            remember(uid)
+            continue
         if uid in pending:
             # Already woken and still awaiting the agent; the
             # retry check below decides whether to re-wake it.
@@ -710,6 +1008,14 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         hkey = handled_key(chat_id, payload)
         if hkey in handled or hkey in stopped_keys:
             del pending[uid]
+            continue
+        if payload.get("media_group_id") in stopped_groups:
+            del pending[uid]
+            continue
+        if entry.get("grouped_into") is not None:
+            # Album sibling: it rides the primary entry's wake
+            # and leaves pending when the primary is handled
+            # (confirm pass); never re-wake it alone.
             continue
         if payload.get("gate_class") == "control":
             # Control commands are never re-woken either (see
@@ -783,6 +1089,7 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         # the single-entry cleanup below (which a multi-entry
         # wake never reaches).
         redelivered.pop("fast_lane", None)
+        redelivered.pop("prompt", None)
         bridge_common.apply_command_gate(redelivered, locked=locked)
         redelivered["locked"] = locked
         redelivered["mode"] = mode
@@ -797,40 +1104,59 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
         warnings.append(f"re-waking unhandled update {uid} "
                         f"(attempt {attempts + 1})")
 
+    _group_media_albums(new_messages, pending, chat_id)
+
     # Fast lane (stage 2): decided HERE by the scan, never by
-    # the worker's reading of the text. Only a lone plain typed
-    # message qualifies: no command, no redelivery, and no
-    # dropped notices riding along in the same wake. It must
-    # also be a private turn whose thinking draft is actually
-    # streaming (B1): the fast-lane reply sends a NEW message
-    # and finalizes the draft, so an entry carrying a fallback
-    # placeholder_message_id (the poller had to send a real
-    # placeholder — a draft failure, or a group chat, where
-    # drafts do not exist) would leave that placeholder orphaned
-    # next to the reply. Anything else takes the full path.
-    if len(new_messages) == 1 and not dropped:
-        entry = new_messages[0]
-        if entry.get("kind") == "message" \
-                and entry.get("origin") == "typed_text" \
-                and entry.get("command_class") == "message" \
-                and entry.get("chat_type") == "private" \
-                and entry.get("thinking_draft_id") \
-                and "placeholder_message_id" not in entry \
-                and not entry.get("parsed_command") \
-                and not entry.get("redelivery"):
+    # the worker's reading of the text. A wake qualifies when
+    # EVERY entry is a plain typed private message whose
+    # thinking draft is actually streaming (B1) and all entries
+    # share one chat: a lone such message, or several of them
+    # in a row (the owner often fires off two or three short
+    # messages in one breath — the worker acks them all, answers
+    # them together in one reply on the newest entry, and marks
+    # the rest handled). No command, no redelivery, and no
+    # dropped notices riding along in the wake: anything else
+    # takes the full path. The fast-lane reply sends a NEW
+    # message and finalizes the draft, so an entry carrying a
+    # fallback placeholder_message_id would leave that
+    # placeholder orphaned next to the reply.
+    if new_messages and not dropped \
+            and len(new_messages) <= FAST_LANE_MAX_ENTRIES \
+            and sum(len(entry.get("text") or "")
+                    for entry in new_messages) \
+            <= FAST_LANE_MAX_TEXT_CHARS \
+            and all(_fast_lane_eligible(entry)
+                    for entry in new_messages) \
+            and len({entry.get("chat_id")
+                     for entry in new_messages}) == 1:
+        stamped_messages = []
+        for entry in new_messages:
             # B2, layer (a): stamp a COPY for the wake payload.
             # The entry object is the very dict stored in
             # pending, so stamping it in place would persist
             # fast_lane into pending.json, where it would
             # survive into a later redelivery and skip the
             # redelivery checks. fast_lane is a per-wake
-            # decision; it is never persisted.
+            # decision; it is never persisted. The explicit
+            # "prompt": "slim" rides on the same copy (its
+            # absence means the full prompt); it is stripped
+            # wherever fast_lane is stripped.
             stamped = dict(entry)
             stamped.pop("fast_lane", None)
             stamped["fast_lane"] = True
-            new_messages[0] = stamped
-        else:
-            entry.pop("fast_lane", None)
+            stamped.pop("prompt", None)
+            stamped["prompt"] = "slim"
+            stamped_messages.append(stamped)
+        new_messages[:] = stamped_messages
+    elif len(new_messages) == 1 and not dropped:
+        # The pre-expansion cleanup, unchanged: a lone
+        # non-qualifying entry loses any stale stamp it
+        # carried in. (Multi-entry wakes need no cleanup:
+        # fresh payloads never carry the stamp, redeliveries
+        # strip it at creation, and album-update copies strip
+        # it when built.)
+        new_messages[0].pop("fast_lane", None)
+        new_messages[0].pop("prompt", None)
 
     new_seen = max_seen
     if not dry_run:
