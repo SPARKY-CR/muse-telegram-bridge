@@ -130,15 +130,21 @@ def main():
             return 0
         if not hint_sent and time.time() >= hint_at:
             try:
-                result = telegram.call("sendMessage", {
-                    "chat_id": args.chat_id,
-                    "text": hint_text(runtime_dir),
-                    "parse_mode": "HTML",
-                    "reply_to_message_id": message_id,
-                    "allow_sending_without_reply": True,
-                }, timeout=15)
-                sent = result.get("result") \
-                    if isinstance(result, dict) else None
+                # Through the helper's send_text, not a bare
+                # telegram.call (round-6 review suggestion 4):
+                # the text is sanitized first and an
+                # entity-parse rejection retries once as
+                # stripped plain text, so a raw < or & in the
+                # STUCK_HINT override can no longer break the
+                # parse and lose the hint. The stop check is
+                # skipped — the hint is the bridge's own
+                # notice, not a turn answer.
+                results = telegram.send_text(
+                    args.chat_id, hint_text(runtime_dir),
+                    reply_to=message_id, parse_mode="HTML",
+                    skip_stop_check=True)
+                sent = results[0].get("result") \
+                    if results else None
                 if isinstance(sent, dict) \
                         and isinstance(sent.get("message_id"), int):
                     hint_message_id = sent["message_id"]

@@ -118,7 +118,8 @@ class PollerSubprocessCase(unittest.TestCase):
         # Fake telegram module + real poller code.
         with open(os.path.join(self.bin_dir, "telegram.py"), "w") as f:
             f.write(FAKE_TELEGRAM)
-        for name in ("poller.py", "bridge_common.py"):
+        for name in ("poller.py", "bridge_common.py",
+                     "fast_lane.py"):
             shutil.copy(os.path.join(REPO, "poller", name),
                         os.path.join(self.poller_dir, name))
         for name in ("typing_keeper.py", "stuck_watchdog.py"):

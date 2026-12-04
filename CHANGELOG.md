@@ -7,6 +7,142 @@ more users.
 
 ## [Unreleased]
 
+### Added
+- **Groq fast lane (bridge-side, opt-in).** A new poller
+  module (`poller/fast_lane.py`) can answer plain typed owner
+  messages at claim time, before any wake: a small Groq model
+  (settings `fast_lane_model_small`, default
+  `openai/gpt-oss-20b`) triages each message — answering simple
+  questions itself, escalating harder ones to the big model
+  (`fast_lane_model_big`, default `openai/gpt-oss-120b`) via
+  a `[[USE_BIG]]` control token, and escalating anything that
+  needs memory, files, tools or an action to the normal wake
+  via `[[ESCALATE]]`. Any Groq failure falls back silently to
+  the wake path; a 429 parks the lane for an hour. Answered
+  messages are marked handled and recorded in the inbox as
+  `groq_lane` entries, so they are never woken or answered
+  twice. The owner's new `/fast` control command (toggle, or
+  `/fast on|off`) switches the lane; the flag lives in
+  settings (default off) and both model ids are settings too,
+  never hard-coded.
+
+### Fixed (round-8 review)
+- **Mangled control tokens are still decisions (R8-2).**
+  Round 7's anywhere-search caught the well-formed shapes,
+  but models mangle tokens further — unclosed or
+  bracketless, re-separated (`[[USE BIG]]`, `[[USE-BIG]]`,
+  `[[USEBIG]]`), decorated, suffixed with a reason,
+  fullwidth, zero-width-split, or HTML-escaped — and those
+  were still delivered to the owner as answer text.
+  Decision parsing now also reduces the reply to bare
+  letters (entities unescaped, NFKC, case-folded,
+  non-letters dropped): `escalate` anywhere in the reduced
+  text escalates, and a reply that is nothing but `usebig`
+  routes to the big model. An ordinary answer that merely
+  uses the words "use" and "big" is untouched.
+- **The persona neutrality check is a property, not a
+  probe (R8-1).** The round-7 regression test probed for
+  the owner's name and field built from fragments —
+  obfuscation, not removal. The probes are gone; the
+  shipped persona is pinned by SHA-256 digest instead, so
+  any edit to it goes red until a human re-pins, and no
+  form of the real strings exists in the repo. The local
+  history of the fast-lane commits was squashed for the
+  same reason, so no retained tree carries the old
+  hard-coded persona.
+- **A 429 restarts the failure streak.** `note_rate_limited`
+  kept the consecutive-failure count, so one failure right
+  after the hour-long cooldown could trip the breaker
+  early; parking for a rate limit now resets the streak.
+
+### Fixed (round-9 review)
+- **A `USE_BIG` with a trailing reason routes up too.**
+  Round 9 approved the lane but spotted the asymmetric
+  tail: `[[ESCALATE: needs memory]]` was caught by the
+  reduced-letters anywhere-match, while `[[USE BIG:
+  complex]]`, `USE BIG\nbecause hard` and
+  `[[USE_BIG_MODEL]]` still leaked to the owner, because
+  the fallback accepted only a reply that was exactly
+  `usebig`. A short reply whose reduced letters start with
+  `usebig` now routes to the big model as well; a long
+  genuine answer that merely opens with the words stays an
+  answer.
+- **Homoglyph tokens escalate.** A Cyrillic or Greek
+  lookalike letter inside a token (`[[ESCАLATE]]` with a
+  Cyrillic А) survived NFKC — it folds width, not script —
+  so the reduced letters never spelled the token word.
+  The reduction now folds the common Cyrillic/Greek
+  lookalikes to Latin before matching; the answer path
+  still sends the original text untouched.
+
+### Fixed (round-7 review)
+- **A `[[USE_BIG]]` from the big model no longer sends
+  "None" (B1).** The tier loop handled only escalate and
+  error after the big call, so a big-model `[[USE_BIG]]`
+  fell through to the send with a `None` text and marked
+  the turn handled — the message was lost. Any outcome that
+  is not an answer with text now falls back to the wake.
+- **Control tokens are decisions anywhere in a reply
+  (B2).** Token detection was prefix-only, so a token after
+  a preamble, or wrapped in backticks, bold or HTML, or
+  lowercased, was sent to the owner as answer text while
+  the message that needed the agent never woke it. A
+  tolerant case-insensitive search now finds a token
+  anywhere, `[[ESCALATE]]` wins when both appear, and a
+  mangled single-bracket token escalates too.
+- **The fast-lane persona carries no personal data (B3).**
+  The shipped persona hard-coded the owner's real name and
+  field of study in a public repo. The persona is now the
+  `fast_lane_persona` setting with a deliberately neutral
+  default; the owner's own wording is runtime config only.
+- **The lane keeps the poller's progress promise (B4).**
+  The synchronous lane could block the claim path for up to
+  40 s per message with the heartbeat deadline untouched.
+  The poller now passes a progress callback (refreshed
+  before every Groq call) and one 25 s budget shared by the
+  whole batch; past the budget the rest of the batch takes
+  the normal path.
+- **The fast-lane tests are hermetic (B5).** Eight tests
+  silently depended on the host's Muse credential helpers
+  and failed on any machine without them (CI included);
+  the flag is now patched in the test setup.
+- **Round-7 follow-ups.** Lane records are flagged
+  `groq_lane`, not `fast_lane` (the scan's slim-wake stamp
+  owns that name; pre-rename records are still read).
+  Replies to earlier messages never enter the lane. A
+  truncated Groq reply (`finish_reason: "length"`) falls
+  back whole instead of sending a fragment. A failed
+  handled-mark is logged instead of swallowed. `/fast`
+  reads the current state through the poll loop's own
+  config path. And a circuit breaker parks the lane for
+  ten minutes after three consecutive Groq failures, so a
+  stalled Groq cannot tax every message with a doomed call.
+
+### Fixed (round-6 review)
+- **The `reply` fallback keeps the rich send's flags.** The
+  one plain-text fallback send in `reply` dropped the rich
+  send's `protect_content` / `strip_urls` flags, so a
+  protected, URL-stripped answer lost both protections
+  exactly when it fell back; it carries them now. The worker
+  prompt's relay rule also names the helper's known
+  plain-text fallbacks (this one, plus `send_text`'s
+  over-4096 stripped split and its entity-parse retry) as
+  failure modes, noting mirror messages never reach the two
+  send fallbacks because their fields are capped.
+- **Prompt wording matches rich-everywhere.** Normal
+  answers and the `/start` welcome are described as going
+  through the rich path (the README table matches), and
+  `approvals_format` output is sent with
+  `send --parse-mode HTML` — never embedded in a rich
+  message, which may collapse its line breaks.
+- **Control replies and the stuck hint use the sanitized
+  send path.** The poller's `_send_control_reply` and the
+  stuck watchdog's hint called the Bot API directly,
+  bypassing `send_text`'s sanitizing and its entity-parse
+  plain-text retry (a raw `STUCK_HINT` override could break
+  the hint's HTML parse and lose it). Both now go through
+  `telegram.send_text`.
+
 ### Fixed (round-5 review)
 - **A failed send's error body survives the re-raise.** The
   error body of a failed `sendMediaGroup` (and of

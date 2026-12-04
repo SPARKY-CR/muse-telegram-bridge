@@ -1421,15 +1421,17 @@ MUTATIONS = [
      "test_format_pending_is_html_and_escapes_values"),
     ("rich: control replies keep parse_mode HTML",
      "poller/poller.py",
-     '            "parse_mode": "HTML",\n'
-     '            "reply_to_message_id": reply_to,',
-     '            "reply_to_message_id": reply_to,',
+     "        telegram.send_text(\n"
+     "            chat_id, text, reply_to=reply_to,\n"
+     "            parse_mode=\"HTML\", skip_stop_check=True)",
+     "        telegram.send_text(\n"
+     "            chat_id, text, reply_to=reply_to,\n"
+     "            skip_stop_check=True)",
      "test_poller.TestControlReply.test_control_reply_is_html"),
     ("rich: stuck hint keeps parse_mode HTML",
      "poller/stuck_watchdog.py",
-     '                    "text": hint_text(runtime_dir),\n'
-     '                    "parse_mode": "HTML",',
-     '                    "text": hint_text(runtime_dir),',
+     "                    reply_to=message_id, parse_mode=\"HTML\",",
+     "                    reply_to=message_id,",
      "test_keeper_watchdog.TestStuckWatchdog.test_hint_is_html"),
     ("rich: stop notice keeps parse_mode HTML",
      "bin/telegram.py",
@@ -1451,6 +1453,302 @@ MUTATIONS = [
      "            code=args.split()[0],",
      "test_i18n.TestLanguageCommand."
      "test_unknown_code_is_escaped_in_reply"),
+    ("FL: a parsed command field bars the fast lane",
+     "poller/fast_lane.py",
+     '    if payload.get("parsed_command"):',
+     '    if False:  # parsed_command check removed',
+     "test_fast_lane.TestEligibility."
+     "test_parsed_command_field_alone_bars_entry"),
+    ("FL: a stopped key bars the fast lane",
+     "poller/fast_lane.py",
+     "    if bridge_common.is_key_stopped(runtime_dir, key):\n"
+     "        return False\n"
+     "    return True",
+     "    if False:  # stop check removed\n"
+     "        return False\n"
+     "    return True",
+     "test_fast_lane.TestEligibility."
+     "test_stopped_key_never_enters"),
+    ("FL: the escalate token is a decision, not an answer",
+     "poller/fast_lane.py",
+     '    if "ESCALATE" in found:\n'
+     '        return "escalate"',
+     '    if "ESCALATE" in found:\n'
+     '        return "use_big"  # escalate no longer wins',
+     "test_fast_lane.TestAttemptDecisions."
+     "test_escalate_wins_when_both_tokens_appear"),
+    ("FL: the use-big token routes to the big model",
+     "poller/fast_lane.py",
+     '    if "USE_BIG" in found:\n'
+     '        return "use_big"',
+     '    if "USE_BIG" in found:\n'
+     '        return "escalate"  # use_big token ignored',
+     "test_fast_lane.TestAttemptDecisions."
+     "test_small_use_big_calls_big_model"),
+    ("FL: a token anywhere in the reply is a decision",
+     "poller/fast_lane.py",
+     "    found = {match.upper() for match in "
+     "_TOKEN_RE.findall(stripped)}",
+     "    found = set()  # full-token search removed",
+     "test_fast_lane.TestAttemptDecisions."
+     "test_use_big_token_mid_reply_routes_to_big"),
+    # Re-aimed in the round-8 fix batch: the normalising
+    # fallback absorbs the [ESCALATE] shape on its own (its
+    # letters are "escalate"), so the old target no longer
+    # distinguishes this branch. Its distinct behaviour is
+    # the partial USE_BIG shape, which the fallback alone
+    # would route to the big model instead of escalating.
+    ("FL: a partial single-bracket token still escalates",
+     "poller/fast_lane.py",
+     "    if _PARTIAL_TOKEN_RE.search(stripped):",
+     "    if False:  # partial tokens ignored",
+     "test_fast_lane.TestAttemptDecisions."
+     "test_partial_use_big_token_escalates"),
+    ("FL: a mangled token still escalates after normalisation",
+     "poller/fast_lane.py",
+     '    if "escalate" in letters:',
+     '    if False:  # normalised escalate match removed',
+     "test_fast_lane.TestAttemptDecisions."
+     "test_html_escaped_token_escalates"),
+    # The round-8 entry "a separator-less use-big still
+    # routes to the big model" was retired in the round-9
+    # batch: the prefix rule below subsumes the old
+    # exact-equality check (the bare word is its shortest
+    # case), the equality branch was removed, and this
+    # entry's mutation pins the branch that now covers
+    # both the bare and the tailed shapes.
+    ("FL: a use-big with a trailing reason still routes up",
+     "poller/fast_lane.py",
+     '    if (letters.startswith("usebig")',
+     "    if (False and letters.startswith(\"usebig\")",
+     "test_fast_lane.TestAttemptDecisions."
+     "test_use_big_with_reason_suffix_uses_big"),
+    ("FL: a homoglyph token still escalates after folding",
+     "poller/fast_lane.py",
+     "    text = text.casefold().translate(_LOOKALIKE_TO_LATIN)",
+     "    text = text.casefold()  # lookalike folding removed",
+     "test_fast_lane.TestAttemptDecisions."
+     "test_cyrillic_lookalike_token_escalates"),
+    ("FL: a non-answer outcome after the tiers falls back",
+     "poller/fast_lane.py",
+     '    if outcome != "answer" or not text:',
+     "    if False:  # non-answer outcomes fall through",
+     "test_fast_lane.TestAttemptDecisions."
+     "test_big_use_big_falls_back_never_sends_none"),
+    ("FL: a reply-to message never enters the lane",
+     "poller/fast_lane.py",
+     '    if payload.get("reply_to_message_id"):',
+     "    if False:  # reply-to check removed",
+     "test_fast_lane.TestEligibility."
+     "test_reply_to_message_never_enters"),
+    ("FL: a truncated reply falls back whole",
+     "poller/fast_lane.py",
+     '    if finish_reason == "length":',
+     '    if finish_reason == "length_never":',
+     "test_fast_lane.TestAttemptFailures."
+     "test_truncated_reply_falls_back"),
+    ("FL: the failure breaker parks the lane",
+     "poller/fast_lane.py",
+     "    if streak >= BREAKER_FAILURES:",
+     "    if streak >= BREAKER_FAILURES + 100:",
+     "test_fast_lane.TestAttemptFailures."
+     "test_three_consecutive_failures_park_the_lane"),
+    ("FL: the batch budget gates the big call",
+     "poller/fast_lane.py",
+     "        if _over_budget(budget_deadline):",
+     "        if False:  # budget check before the big call removed",
+     "test_fast_lane.TestProgressAndBudget."
+     "test_budget_running_out_mid_attempt_skips_the_big_call"),
+    ("FL: progress is refreshed before a Groq call",
+     "poller/fast_lane.py",
+     "            progress(PROGRESS_WINDOW_SECS)",
+     "            pass  # progress(PROGRESS_WINDOW_SECS)",
+     "test_fast_lane.TestProgressAndBudget."
+     "test_progress_is_refreshed_before_each_groq_call"),
+    ("FL: the persona comes from settings, never the repo",
+     "poller/fast_lane.py",
+     '        "persona": _persona_setting('
+     'merged.get("fast_lane_persona")),',
+     '        "persona": _persona_setting(None),'
+     "  # persona setting ignored",
+     "test_fast_lane.TestSettings."
+     "test_persona_comes_from_settings"),
+    ("FL: the shipped persona text is digest-pinned",
+     "poller/fast_lane.py",
+     "زبانِ خودِ پیام جواب بده",
+     "زبانِ خودِ پیام جواب نده",
+     "test_fast_lane.TestSettings."
+     "test_default_persona_is_neutral"),
+    ("FL: lane records are flagged groq_lane",
+     "poller/fast_lane.py",
+     '        "groq_lane": True,',
+     '        "groq_lane": False,  # lane records unflagged',
+     "test_fast_lane.TestContext."
+     "test_context_includes_history_and_lane_records"),
+    ("FL: a failed handled-mark is logged, not silent",
+     "poller/fast_lane.py",
+     "        if log is not None:\n"
+     '            log(f"fast lane: could not mark {key} handled: '
+     '{exc}")',
+     "        if log is None:\n"
+     '            log(f"fast lane: could not mark {key} handled: '
+     '{exc}")',
+     "test_fast_lane.TestAttemptFailures."
+     "test_handled_mark_failure_is_logged_not_silent"),
+    ("FL: /fast reads current via the poller's config path",
+     "poller/poller.py",
+     "    current = fast_lane.load_settings(\n"
+     '        runtime_dir, config_path)["enabled"]',
+     "    current = fast_lane.load_settings(\n"
+     '        runtime_dir)["enabled"]',
+     "test_fast_lane.TestFastCommand."
+     "test_current_state_comes_from_the_poller_config_path"),
+    # Re-aimed in round 8: since the round-7 B1 post-loop
+    # guard, mutating the use-big branch is invisible to the
+    # both-tiers-misbehave tests (any non-answer outcome now
+    # falls back before the branch can make a difference), so
+    # this entry targets the successful use-big path, which
+    # still distinguishes the branch.
+    ("FL: the big model is called on use-big",
+     "poller/fast_lane.py",
+     '    if outcome == "use_big":',
+     '    if outcome == "use_big_never":',
+     "test_fast_lane.TestAttemptDecisions."
+     "test_small_use_big_calls_big_model"),
+    # Re-aimed in round 8 for the same B1 reason: the guard
+    # absorbs the mutated error branch on the direct failure
+    # tests, so this entry targets the 429 test, whose
+    # cooldown assertions still distinguish it.
+    ("FL: a Groq error falls back, never sends",
+     "poller/fast_lane.py",
+     '    if outcome == "error":',
+     '    if outcome == "error_never":',
+     "test_fast_lane.TestAttemptFailures."
+     "test_429_sets_cooldown_and_skips"),
+    ("FL: a 429 parks the lane in a cooldown",
+     "poller/fast_lane.py",
+     "            note_rate_limited(runtime_dir, now=now)",
+     "            pass  # note_rate_limited(runtime_dir, now=now)",
+     "test_fast_lane.TestAttemptFailures."
+     "test_429_sets_cooldown_and_skips"),
+    ("FL: a 429 restarts the failure streak",
+     "poller/fast_lane.py",
+     '        "consecutive_failures": 0,',
+     '        "consecutive_failures_kept": 0,  # streak kept',
+     "test_fast_lane.TestAttemptFailures."
+     "test_rate_limit_resets_the_failure_streak"),
+    ("FL: an answered message is marked handled",
+     "poller/fast_lane.py",
+     "        bridge_common.append_handled(handled_path, key)",
+     "        pass  # bridge_common.append_handled(handled_path, key)",
+     "test_fast_lane.TestScanSuppression."
+     "test_answered_message_is_never_woken"),
+    ("FL: the small model id comes from settings",
+     "poller/fast_lane.py",
+     "    outcome, text, status = groq_chat(\n"
+     "        _small_system_prompt(settings[\"persona\"]), context,\n"
+     "        user_text, settings[\"model_small\"])",
+     "    outcome, text, status = groq_chat(\n"
+     "        _small_system_prompt(settings[\"persona\"]), context,\n"
+     "        user_text, DEFAULT_MODEL_SMALL)",
+     "test_fast_lane.TestAttemptDecisions."
+     "test_models_in_requests_come_from_settings"),
+    ("FL: the Groq request carries the curl user-agent",
+     "poller/fast_lane.py",
+     '    request.add_header("User-Agent", USER_AGENT)',
+     '    pass  # request.add_header("User-Agent", USER_AGENT)',
+     "test_fast_lane.TestAttemptDecisions."
+     "test_request_carries_curl_user_agent"),
+    ("FL: /fast with no argument toggles the lane",
+     "poller/poller.py",
+     "        new = not current",
+     "        new = current",
+     "test_fast_lane.TestFastCommand."
+     "test_toggle_turns_on_then_off"),
+    ("FL: /fast is a control command",
+     "poller/bridge_common.py",
+     'CONTROL_COMMANDS = {"stop", "stopall", "language", '
+     '"version", "fast"}',
+     'CONTROL_COMMANDS = {"stop", "stopall", "language", '
+     '"version"}',
+     "test_fast_lane.TestFastCommand."
+     "test_fast_is_a_control_command"),
+    ("FL: settings rewrites preserve the /fast choice",
+     "bin/telegram.py",
+     '    if fast_lane is None \\\n'
+     '            and isinstance(stored.get("fast_lane"), bool):',
+     '    if False:  # fast_lane preservation removed',
+     "test_fast_lane.TestFastCommand."
+     "test_state_survives_a_settings_rewrite"),
+    ("round-6 S1: the reply fallback keeps the rich send's flags",
+     "bin/telegram.py",
+     "            send_text(chat_id, plain or \"(empty reply)\",\n"
+     "                      reply_to=message_id,\n"
+     "                      protect_content=protect_content,\n"
+     "                      strip_urls_flag=strip_urls_flag)",
+     "            send_text(chat_id, plain or \"(empty reply)\",\n"
+     "                      reply_to=message_id)",
+     "test_telegram.TestFastLaneHelpers."
+     "test_reply_fallback_keeps_rich_send_flags"),
+    ("round-6 S1: the prompt names the known plain-text fallbacks",
+     "docs/worker-prompt.md",
+     "The helper itself has known plain-text fallbacks",
+     "The helper itself has no plain-text fallbacks",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
+    ("round-6 S2: normal answers go through the rich path",
+     "docs/worker-prompt.md",
+     "Normal messages: reply with `send_rich` to the entry's "
+     "`chat_id`, threading with `--reply-to <message_id>` — "
+     "normal answers go through the rich path like every other "
+     "bot message, never plain `send`.",
+     "Normal messages: reply with send to the entry's "
+     "`chat_id`, threading with `--reply-to <message_id>`.",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
+    ("round-6 S2: the /start welcome is sent rich",
+     "docs/worker-prompt.md",
+     "`/start`: short welcome only, sent rich like every other "
+     "bot message.",
+     "`/start`: short plain welcome only.",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
+    ("round-6 S3: approvals_format goes out via the HTML send",
+     "docs/worker-prompt.md",
+     "so always send `approvals_format` output with "
+     "`send --parse-mode HTML`, which keeps the line breaks — "
+     "never embed it in a rich message.",
+     "so embed it in the rich message as it stands.",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
+    ("round-6 S4: the control reply goes through send_text",
+     "poller/poller.py",
+     "        telegram.send_text(\n"
+     "            chat_id, text, reply_to=reply_to,\n"
+     "            parse_mode=\"HTML\", skip_stop_check=True)",
+     "        telegram.call(\"sendMessage\", {\n"
+     "            \"chat_id\": chat_id, \"text\": text,\n"
+     "            \"parse_mode\": \"HTML\",\n"
+     "            \"reply_to_message_id\": reply_to,\n"
+     "            \"allow_sending_without_reply\": True}, timeout=10)",
+     "test_poller.TestControlReply."
+     "test_control_reply_goes_through_send_text"),
+    ("round-6 S4: the stuck hint goes through send_text",
+     "poller/stuck_watchdog.py",
+     "                results = telegram.send_text(\n"
+     "                    args.chat_id, hint_text(runtime_dir),\n"
+     "                    reply_to=message_id, parse_mode=\"HTML\",\n"
+     "                    skip_stop_check=True)",
+     "                _direct = telegram.call(\"sendMessage\", {\n"
+     "                    \"chat_id\": args.chat_id,\n"
+     "                    \"text\": hint_text(runtime_dir),\n"
+     "                    \"parse_mode\": \"HTML\",\n"
+     "                    \"reply_to_message_id\": message_id,\n"
+     "                    \"allow_sending_without_reply\": True},\n"
+     "                    timeout=15)\n"
+     "                results = [_direct]",
+     "test_keeper_watchdog.TestStuckWatchdog."
+     "test_hint_goes_through_send_text"),
 ]
 
 

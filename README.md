@@ -166,7 +166,7 @@ Read-only commands run immediately:
 
 | Command | What it does |
 |---|---|
-| `/start` | Short plain welcome (no menu attached). |
+| `/start` | Short rich welcome (no menu attached). |
 | `/menu` | The command list as formatted text. |
 | `/help` | Command list for this version. |
 | `/status` | Session and bridge status summary. |

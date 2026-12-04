@@ -36,6 +36,27 @@ def call(method, params=None, timeout=30):
 def delete_message(chat_id, message_id):
     return call("deleteMessage",
                 {"chat_id": chat_id, "message_id": message_id})
+
+
+def send_text(chat_id, text, reply_to=None, markup=None,
+              parse_mode=None, protect_content=False,
+              strip_urls_flag=False, skip_stop_check=False):
+    path = os.environ.get("FAKE_TELEGRAM_CALLS", "/dev/null")
+    try:
+        with open(path, "a") as f:
+            f.write(json.dumps({"method": "sendText", "params": {
+                "chat_id": chat_id, "text": text,
+                "reply_to": reply_to, "parse_mode": parse_mode,
+                "skip_stop_check": skip_stop_check}}) + "\\n")
+    except OSError:
+        pass
+    params = {"chat_id": chat_id, "text": text,
+              "reply_to_message_id": reply_to,
+              "allow_sending_without_reply": True}
+    if parse_mode:
+        params["parse_mode"] = parse_mode
+    call("sendMessage", params)
+    return [{"ok": True, "result": {"message_id": 4242}}]
 '''
 
 
@@ -52,7 +73,8 @@ class SignalCase(unittest.TestCase):
         with open(os.path.join(self.bin_dir, "telegram.py"), "w") as f:
             f.write(FAKE_TELEGRAM)
         for name in ("typing_keeper.py", "stuck_watchdog.py",
-                     "bridge_common.py", "poller.py"):
+                     "bridge_common.py", "poller.py",
+                     "fast_lane.py"):
             shutil.copy(os.path.join(REPO, "poller", name),
                         os.path.join(self.poller_dir, name))
         self.handled = os.path.join(self.runtime, "handled.txt")
@@ -224,6 +246,28 @@ class TestStuckWatchdog(SignalCase):
             timeout=5))
         hint = self._calls("sendMessage")[0]["params"]
         self.assertEqual(hint.get("parse_mode"), "HTML")
+        self._mark_handled(key)
+        code = proc.wait(timeout=10)
+        self.assertEqual(code, 0)
+
+    def test_hint_goes_through_send_text(self):
+        # Round-6 review suggestion 4: the hint used to call
+        # telegram.call directly, bypassing the helper's
+        # sanitize + entity-parse plain-retry path (a raw
+        # STUCK_HINT override could break the HTML parse and
+        # lose the hint). It now goes through
+        # telegram.send_text, like every other bot send.
+        key = f"{OWNER}:14"
+        proc = self._start("stuck_watchdog.py", key,
+                           "--threshold", "0.5", "--interval", "0.2",
+                           "--max-secs", "30")
+        self.assertTrue(self._wait_for(
+            lambda: len(self._calls("sendText")) >= 1,
+            timeout=5))
+        hint = self._calls("sendText")[0]["params"]
+        self.assertEqual(hint.get("parse_mode"), "HTML")
+        self.assertTrue(hint.get("skip_stop_check"))
+        self.assertEqual(hint.get("reply_to"), 14)
         self._mark_handled(key)
         code = proc.wait(timeout=10)
         self.assertEqual(code, 0)

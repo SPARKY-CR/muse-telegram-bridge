@@ -891,6 +891,45 @@ class TestControlReply(unittest.TestCase):
         self.assertEqual(calls[0][1].get("parse_mode"), "HTML")
         self.assertEqual(calls[0][1]["reply_to_message_id"], 42)
 
+    def test_control_reply_goes_through_send_text(self):
+        # Round-6 review suggestion 4: the control reply used
+        # to call telegram.call directly, bypassing the
+        # helper's sanitize + entity-parse plain-retry path.
+        # It now goes through send_text (HTML; stop check
+        # skipped — control replies are the bridge's own fixed
+        # strings, and the stop notice must not suppress
+        # itself).
+        seen = {}
+
+        def fake_send_text(chat_id, text, **kw):
+            seen["chat_id"] = chat_id
+            seen["text"] = text
+            seen.update(kw)
+            return [{"ok": True, "result": {"message_id": 9}}]
+
+        with mock.patch.object(poller.telegram, "send_text",
+                               fake_send_text):
+            sent = poller._send_control_reply(
+                OWNER, 42, "⏹ متوقف شد", None)
+        self.assertTrue(sent)
+        self.assertEqual(seen["chat_id"], OWNER)
+        self.assertEqual(seen["reply_to"], 42)
+        self.assertEqual(seen["parse_mode"], "HTML")
+        self.assertTrue(seen["skip_stop_check"])
+
+    def test_control_reply_failure_returns_false(self):
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("network down")
+
+        log_path = os.path.join(
+            tempfile.mkdtemp(prefix="control-reply-"), "poller.log")
+        with mock.patch.object(poller.telegram, "send_text", boom):
+            sent = poller._send_control_reply(
+                OWNER, 42, "⏹ متوقف شد", log_path)
+        self.assertFalse(sent)
+        with open(log_path, encoding="utf-8") as f:
+            self.assertIn("control reply failed", f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

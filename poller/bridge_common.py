@@ -136,13 +136,14 @@ SETTINGS_COMMANDS = {"lock", "mode", "unlock"}
 # Owner mechanical controls: /stop cancels the work currently
 # in progress, /stopall cancels everything in progress and
 # queued, /language shows or changes the bot's fixed-string
-# language, and /version reports the bridge version. They act
-# mechanically at the poller/helper level (a stop marker the
-# delivery path honours; a settings write; a fixed reply), so
-# they are classified here and are never blocked by locked
+# language, /version reports the bridge version, and /fast
+# shows or switches the Groq fast lane. They act mechanically
+# at the poller/helper level (a stop marker the delivery path
+# honours; a settings write; a fixed reply), so they are
+# classified here and are never blocked by locked
 # mode — pausing writes must never disable the owner's brake
 # or their language switch.
-CONTROL_COMMANDS = {"stop", "stopall", "language", "version"}
+CONTROL_COMMANDS = {"stop", "stopall", "language", "version", "fast"}
 KNOWN_COMMANDS = (READ_ONLY_COMMANDS | CONFIRM_COMMANDS
                   | EPHEMERAL_COMMANDS | SETTINGS_COMMANDS
                   | CONTROL_COMMANDS)
@@ -1202,6 +1203,18 @@ def classify(update, owner_id, allow_groups=False):
     media_group_id = msg.get("media_group_id")
     if isinstance(media_group_id, str) and media_group_id:
         base["media_group_id"] = media_group_id
+    # A reply to an earlier message: carry the target id so
+    # consumers can tell a reply from a fresh standalone
+    # message (the Groq fast lane, for one, must never treat
+    # a reply as a fresh simple message — its meaning lives
+    # in the message it answers).
+    reply_to = msg.get("reply_to_message")
+    if isinstance(reply_to, dict):
+        reply_to_id = reply_to.get("message_id")
+        if isinstance(reply_to_id, int) \
+                and not isinstance(reply_to_id, bool) \
+                and reply_to_id:
+            base["reply_to_message_id"] = reply_to_id
     forwarded = any(key in msg for key in (
         "forward_origin", "forward_from", "forward_from_chat",
         "forward_sender_name", "forward_date", "forward_signature"))

@@ -42,6 +42,7 @@
   "cmd_today_desc": "برنامه و کارهای امروز",
   "cmd_unlock_desc": "بازکردن قفل فرمان‌ها",
   "cmd_version_desc": "نسخه‌ی فعلی پل",
+  "cmd_fast_desc": "خط سریع گروک (روشن/خاموش)",
   "language_available": "زبان‌های موجود: {languages}",
   "language_changed": "✅ زبان ربات به {name} ({code}) تغییر کرد",
   "language_current": "زبان فعلی ربات: {name} ({code})",
@@ -81,5 +82,8 @@
       "یکم طول کشید، هنوز دارم روش کار می‌کنم"
     ]
   ],
-  "version_text": "🤖 نسخه‌ی فعلی پل: {version}"
+  "version_text": "🤖 نسخه‌ی فعلی پل: {version}",
+  "fast_on": "⚡ خط سریع روشن است — پیام‌های ساده را گروک فوری جواب می‌دهد",
+  "fast_off": "خط سریع خاموش است — همه‌ی پیام‌ها مثل قبل پیش خورکک می‌روند",
+  "fast_usage": "برای تغییر: /fast (برعکس کردن وضعیت) یا /fast on و /fast off"
 }

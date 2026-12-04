@@ -81,6 +81,25 @@ ANCHORS = [
     "Relayed reports and notifications",
     "never send a relayed report as plain text",
     "already Telegram HTML",
+    # Round-6 review suggestion 1 (docs half): the relay
+    # rule names the helper's own known plain-text fallbacks
+    # (reply's emergency send; send_text's over-4096 split
+    # and its entity-parse retry) as failure modes, and the
+    # mirror never reaches the two send fallbacks because
+    # its fields are capped.
+    "known plain-text fallbacks",
+    "Mirror messages never reach those two send fallbacks",
+    # Round-6 review suggestion 2: normal answers and the
+    # /start welcome go through the rich path too — the
+    # prompt must not call either of them plain.
+    "normal answers go through the rich path",
+    "`/start`: short welcome only, sent rich",
+    # Round-6 review suggestion 3: approvals_format output
+    # is line-based; it goes out via send --parse-mode HTML
+    # (which keeps the line breaks), never embedded in a
+    # rich message (which may collapse them together).
+    "send `approvals_format` output with `send --parse-mode HTML`",
+    "never embed it in a rich message",
 ]
 
 

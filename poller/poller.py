@@ -73,6 +73,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "bin"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bridge_common  # noqa: E402
+import fast_lane  # noqa: E402
 import telegram  # noqa: E402
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1167,15 +1168,17 @@ def _send_control_reply(chat_id, reply_to, text, log_path,
     message: the texts are fixed locale strings (no markup of
     their own) plus values the handlers escape before they get
     here (the /language unknown-code echo), so nothing raw can
-    break the parse or inject formatting."""
+    break the parse or inject formatting. The send goes
+    through the helper's send_text — the sanitized path, whose
+    entity-parse rejection retries once as stripped plain
+    text — never a bare telegram.call (round-6 review
+    suggestion 4). The stop check is skipped: control replies
+    are the bridge's own fixed strings, and the stop notice
+    must not suppress itself."""
     try:
-        telegram.call("sendMessage", {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "reply_to_message_id": reply_to,
-            "allow_sending_without_reply": True,
-        }, timeout=10)
+        telegram.send_text(
+            chat_id, text, reply_to=reply_to,
+            parse_mode="HTML", skip_stop_check=True)
         return True
     except Exception as exc:  # noqa: BLE001 - best-effort notice
         log_line(log_path, f"{fail_label} failed: {exc}")
@@ -1305,6 +1308,50 @@ def handle_version_command(runtime_dir, handled_path, payload):
     return bridge_common.get_string(
         "version_text", runtime_dir=runtime_dir,
         version=bridge_common.bridge_version())
+
+
+def handle_fast_command(runtime_dir, handled_path, payload,
+                        log_path=None, config_path=None):
+    """Act on an owner /fast at claim time and return the fixed
+    reply text announcing the (new) fast-lane state.
+
+    No argument toggles the lane; "on"/"off" set it outright.
+    The choice is stored in runtime/settings.json through the
+    helper's settings_set, so it survives poller restarts and
+    unrelated settings writes preserve it. The command itself
+    is marked handled: mechanical, never a worker turn, and
+    locked mode never blocks it (gate class control). An
+    unknown argument changes nothing and earns the usage
+    line. "Current" is read through the poll loop's own
+    config path (config_path), never the default: the two
+    must agree, or a toggle flips the wrong way."""
+    _mark_handled_quietly(handled_path, _payload_key(payload))
+    args = (payload.get("args") or "").strip().lower()
+    current = fast_lane.load_settings(
+        runtime_dir, config_path)["enabled"]
+    if args == "on":
+        new = True
+    elif args == "off":
+        new = False
+    elif not args:
+        new = not current
+    else:
+        return bridge_common.get_string(
+            "fast_usage", runtime_dir=runtime_dir)
+    if new != current:
+        telegram.settings_set(fast_lane=new,
+                              runtime_dir=runtime_dir)
+    if log_path:
+        log_line(log_path,
+                 f"fast command: {'on' if current else 'off'} "
+                 f"-> {'on' if new else 'off'}")
+    return "\n".join([
+        bridge_common.get_string(
+            "fast_on" if new else "fast_off",
+            runtime_dir=runtime_dir),
+        bridge_common.get_string(
+            "fast_usage", runtime_dir=runtime_dir),
+    ])
 
 
 def signal_message(chat_id, message_id, runtime_dir, log_path,
@@ -1851,8 +1898,73 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                               log_path),
                         kwargs={"fail_label": "version reply"},
                         daemon=True).start()
+                elif command == "fast":
+                    reply_text = handle_fast_command(
+                        runtime_dir, handled_path, payload,
+                        log_path=log_path, config_path=config_path)
+                    threading.Thread(
+                        target=_send_control_reply,
+                        args=(target_chat,
+                              payload.get("message_id"), reply_text,
+                              log_path),
+                        kwargs={"fail_label": "fast reply"},
+                        daemon=True).start()
             seen_id = read_seen(seen_path)
             seen_recent = read_seen_recent_ids(seen_path)
+            # Groq fast lane (pre-wake): with the lane on, a
+            # plain typed owner message may be answered by the
+            # bridge itself here — after the mechanical
+            # controls, before any signalling — so an answered
+            # message never starts a keeper, a watchdog, or a
+            # wake, and can never be answered twice (the lane
+            # marks it handled, the same claim/scan mechanism
+            # the control commands use). Anything the lane does
+            # not answer falls through to the normal signal/wake
+            # path below, untouched. With the lane off this pass
+            # is skipped entirely. Replayed updates (already
+            # processed before a crash) are skipped with the
+            # same rule the signal loop uses.
+            fast_answered = set()
+            fl_settings = fast_lane.load_settings(
+                runtime_dir, config_path)
+            if fl_settings["enabled"]:
+                # One time budget for the whole batch (round-7
+                # B4): the lane refreshes the progress deadline
+                # before every Groq call, and once the budget
+                # is spent the rest of the batch skips the lane
+                # entirely, so a stalled Groq can never stall
+                # the poll loop batch after batch.
+                fl_deadline = time.time() \
+                    + fast_lane.BATCH_BUDGET_SECS
+                for upd, payload in owner_payloads:
+                    uid = upd.get("update_id", 0)
+                    if uid in seen_recent:
+                        continue
+                    if seen_id is not None and uid <= seen_id \
+                            and not seen_recent:
+                        continue
+                    key = _payload_key(payload)
+                    if not key:
+                        continue
+                    try:
+                        if fast_lane.attempt(
+                                runtime_dir, inbox_path,
+                                handled_path, chat_id, payload,
+                                settings=fl_settings,
+                                log=lambda text: log_line(
+                                    log_path, text),
+                                progress=lambda secs:
+                                    _set_progress_deadline(
+                                        heartbeat, secs),
+                                budget_deadline=fl_deadline):
+                            fast_answered.add(key)
+                    except Exception as exc:  # noqa: BLE001
+                        # The lane must never block the wake
+                        # path: a lane bug costs latency, never
+                        # the message.
+                        log_line(log_path,
+                                 f"fast lane error for {key}: "
+                                 f"{exc}; signalling normally")
             for upd, payload in owner_payloads:
                 uid = upd.get("update_id", 0)
                 # A replayed update (crash between inbox write and
@@ -1865,6 +1977,10 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                     continue
                 if seen_id is not None and uid <= seen_id \
                         and not seen_recent:
+                    continue
+                if _payload_key(payload) in fast_answered:
+                    # Answered by the fast lane at claim time:
+                    # no receipt, keeper, watchdog, or wake.
                     continue
                 target = signal_target(payload, chat_id)
                 if target is not None:

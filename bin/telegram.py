@@ -230,6 +230,7 @@ BOT_COMMANDS = [
     {"command": "stopall", "description": "توقف همه‌ی کارها و صف"},
     {"command": "language", "description": "تغییر زبان ربات"},
     {"command": "version", "description": "نسخه‌ی فعلی پل"},
+    {"command": "fast", "description": "خط سریع گروک (روشن/خاموش)"},
 ]
 
 # Command names in menu order; descriptions live in the locales
@@ -3954,11 +3955,14 @@ def settings_get(runtime_dir=None):
 
 
 def settings_set(mode=None, locked=None, language=None,
-               runtime_dir=None):
+                 fast_lane=None, runtime_dir=None):
     """Update runtime settings under a lock with an atomic
     write. Returns the stored settings. A language must be a
     valid code AND have a locale file — /language can never
-    strand the bot on a language it has no strings for."""
+    strand the bot on a language it has no strings for. The
+    fast_lane flag is the owner's /fast choice: it is written
+    only when set or already stored, so an unrelated update
+    can neither invent it nor drop it."""
     current = settings_get(runtime_dir)
     if mode is not None:
         if mode not in SETTINGS_MODES:
@@ -3974,6 +3978,11 @@ def settings_set(mode=None, locked=None, language=None,
             raise ValueError(
                 f"settings_set refused: bad language {language!r}")
         current["language"] = code
+    if fast_lane is not None:
+        if not isinstance(fast_lane, bool):
+            raise ValueError(
+                "settings_set refused: fast_lane must be bool")
+        current["fast_lane"] = fast_lane
     path = _runtime_file("settings.json", runtime_dir,
                          "TELEGRAM_SETTINGS_FILE")
     stored = bridge_common.load_json_file(path) or {}
@@ -3982,6 +3991,11 @@ def settings_set(mode=None, locked=None, language=None,
         # as a side effect of an unrelated update: settings only
         # carries a language once one is chosen with /language.
         current.pop("language", None)
+    if fast_lane is None \
+            and isinstance(stored.get("fast_lane"), bool):
+        # Preserve an owner's /fast choice across unrelated
+        # updates (the same no-drop rule as language above).
+        current["fast_lane"] = stored["fast_lane"]
     _write_json_locked(path, current)
     return settings_get(runtime_dir)
 
@@ -4266,7 +4280,10 @@ def reply(key, text, rtl=False, markdown=False, protect_content=False,
     """One-call turn end (fast lane): send the final rich answer
     for the key's chat and mark the key handled EVEN IF the send
     fails — on failure, one short plain-text fallback send is
-    tried first, and the key is marked handled either way, so a
+    tried first (carrying the same protect_content /
+    strip_urls flags as the rich send, so the fallback never
+    silently drops a protection the answer was sent with), and
+    the key is marked handled either way, so a
     failed final can never strand the turn into a redelivery
     loop or leave the owner with silence. The outcome is
     honest, though: when neither send delivered, the CLI
@@ -4304,7 +4321,9 @@ def reply(key, text, rtl=False, markdown=False, protect_content=False,
                 # reads as a complete (if odd) answer.
                 plain = plain[:1000] + "(…)"
             send_text(chat_id, plain or "(empty reply)",
-                      reply_to=message_id)
+                      reply_to=message_id,
+                      protect_content=protect_content,
+                      strip_urls_flag=strip_urls_flag)
             outcome["fallback"] = True
         except Exception as exc2:  # noqa: BLE001 - still mark handled
             outcome["error"] = f"{exc}; fallback failed: {exc2}"

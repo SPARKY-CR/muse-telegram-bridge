@@ -1735,6 +1735,30 @@ class TestFastLaneHelpers(TelegramTestCase):
         plain.assert_called_once()
         self.assertIn("111111111:5", self._handled_keys())
 
+    def test_reply_fallback_keeps_rich_send_flags(self):
+        # Round-6 review suggestion 1: the plain fallback used
+        # to drop the rich send's protect_content /
+        # strip_urls flags, so a protected, URL-stripped
+        # answer lost both protections exactly when it fell
+        # back.
+        captured = {}
+
+        def boom(chat_id, text, **kw):
+            raise RuntimeError("rich send failed")
+
+        def fake_plain(chat_id, text, **kw):
+            captured.update(kw)
+            return [{"ok": True}]
+
+        with mock.patch.object(telegram, "send_rich", boom), \
+                mock.patch.object(telegram, "send_text", fake_plain):
+            out = telegram.reply("111111111:5", "<p>hi</p>",
+                                 protect_content=True,
+                                 strip_urls_flag=True)
+        self.assertTrue(out["fallback"])
+        self.assertTrue(captured.get("protect_content"))
+        self.assertTrue(captured.get("strip_urls_flag"))
+
     def test_reply_marks_handled_when_every_send_fails(self):
         def boom(chat_id, text, **kw):
             raise RuntimeError("all sends failed")
