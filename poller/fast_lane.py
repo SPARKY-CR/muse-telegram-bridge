@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Groq fast lane for the Telegram bridge poller.
+"""Provider fast lane for the Telegram bridge poller.
 
 The lane sits in the poller at claim time, BEFORE any wake
 signalling: the poller is the first place an owner message is
@@ -14,35 +14,55 @@ Design (owner decisions, 2026-12-04):
 - Only a plain typed text message from the owner in the
   private chat can enter. Commands, media, albums, forwards
   and stopped turns never enter; they take the normal path.
-- Two Groq models, both read from settings (never hard-coded
-  here beyond the defaults): the SMALL model triages every
-  eligible message — it answers a simple question itself,
-  returns [[USE_BIG]] for a harder/longer one, or
-  [[ESCALATE]] when the message needs the agent (memory,
-  files, tools, an action) or it is unsure. On [[USE_BIG]]
-  the BIG model gets the same message; it may still answer
-  [[ESCALATE]]. "When in doubt, send it up" is written into
-  both prompts. The tokens are control signals only: a token
-  ANYWHERE in a reply makes the whole reply a decision, never
-  an answer, and the owner never sees them.
+- Two models from the configured provider, both read from
+  settings (never hard-coded here beyond the defaults): the
+  SMALL model triages every eligible message — it answers a
+  simple question itself, returns [[USE_BIG]] for a
+  harder/longer one, or [[ESCALATE]] when the message needs
+  the agent (memory, files, tools, an action) or it is
+  unsure. On [[USE_BIG]] the BIG model gets the same
+  message; it may still answer [[ESCALATE]]. "When in doubt,
+  send it up" is written into both prompts. The tokens are
+  control signals only: a token ANYWHERE in a reply makes
+  the whole reply a decision, never an answer, and the owner
+  never sees them.
 - Every failure (network, HTTP error, timeout, malformed,
   truncated or empty reply) falls back silently to the
   normal wake path. A 429 parks the lane in a one-hour
   cooldown, recorded in fast_lane_state.json, so a
   rate-limited lane costs one failed call per hour, not one
   per message; three consecutive failures of any kind park
-  it for ten minutes (a circuit breaker), so a stalled Groq
-  cannot tax every message either.
+  it for ten minutes (a circuit breaker), so a stalled
+  provider cannot tax every message either.
 - The lane runs synchronously in the poller's claim path,
   so it keeps the poller's progress promise alive before
-  every Groq call (the poller passes a progress callback)
-  and one batch of messages shares a single time budget:
-  once the budget is spent, the rest of the batch skips the
-  lane and takes the normal path.
+  every provider call (the poller passes a progress
+  callback) and one batch of messages shares a single time
+  budget: once the budget is spent, the rest of the batch
+  skips the lane and takes the normal path.
 - The persona in the system prompt comes from settings
   (`fast_lane_persona`); the persona shipped in this repo
   is deliberately neutral — the owner's own wording is a
   runtime setting, never repo content.
+- One voice (unification batch): a shared style pack and a
+  shared set of integrity rules are injected identically
+  into both models' prompts — warm, short and informal,
+  with the generic-assistant clichés banned by pattern
+  (never quoted, so the models cannot parrot them) — and
+  identity questions, jokes and meta-talk about the
+  conversation always escalate to the agent, as does
+  anything that would contradict the persona. The lane's
+  answers are delivered on the worker's surface, not as
+  bare messages: the poller starts the claim ceremony
+  (reaction, thinking draft, typing keeper, watchdog) the
+  moment the lane engages, in parallel with the provider
+  call, and the answer finalizes that draft as a rich
+  message — or edits the claim placeholder in place when
+  the draft failed — falling back to the plain HTML send
+  only when the rich path fails. An escalation hands the
+  message back with the ceremony already running, so the
+  worker wakes into the same streaming draft the normal
+  signal path would have started, just earlier.
 - An answered message is marked handled (the same claim/scan
   mechanism the control commands use) and the poller skips
   signalling it, so it can never be answered twice; the Q&A
@@ -53,9 +73,14 @@ Design (owner decisions, 2026-12-04):
   the lane and won), the lane discards its answer instead of
   competing with the agent's turn.
 
-The Groq credential lives in the registered custom.groq
-connection; only a surrogate passes through here, swapped for
-the real key on the way out to api.groq.com. No key is ever
+The provider is NOT welded to one vendor: the API base and
+the credential connection are settings (`fast_lane_api_base`,
+`fast_lane_connection`), so any OpenAI-compatible provider
+can serve the lane — the defaults are Groq's base and the
+registered custom.groq connection. Only a credential
+surrogate passes through here, swapped for the real key on
+the way out to the configured provider's host (the allowed
+hosts are derived from the base URL itself). No key is ever
 read, stored, or logged by this module.
 """
 
@@ -67,6 +92,7 @@ import sys
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -77,7 +103,8 @@ import telegram  # noqa: E402
 
 # Muse Secure Vault helpers, when available (same guarded
 # import as bin/telegram.py). Without them the lane can never
-# call Groq and every attempt falls back to the wake path.
+# call the provider and every attempt falls back to the wake
+# path.
 try:
     sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
     from dynamic_credentials import (  # noqa: E402
@@ -88,20 +115,24 @@ except ImportError:
     HAVE_MUSE_CREDENTIALS = False
     add_surrogate_to_request = None
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_HOSTS = ["api.groq.com"]
-GROQ_CREDENTIAL = "custom.groq"
-# Cloudflare bans the default Python user-agent signature on
-# api.groq.com (error 1010); a plain curl UA passes.
+# The provider defaults are Groq's; both are settings
+# (fast_lane_api_base / fast_lane_connection), so another
+# OpenAI-compatible provider can serve the lane instead.
+DEFAULT_API_BASE = "https://api.groq.com/openai/v1"
+DEFAULT_CONNECTION = "custom.groq"
+# Some providers front their API with a CDN that bans the
+# default Python user-agent signature (Groq's Cloudflare
+# answers error 1010); a plain curl UA passes.
 USER_AGENT = "curl/8.5.0"
-REQUEST_TIMEOUT = 20  # seconds, per Groq call — hard and short
+REQUEST_TIMEOUT = 20  # seconds, per provider call — hard and short
 MAX_TOKENS = 1024
 COOLDOWN_SECS = 3600  # one hour parked after a 429
 BREAKER_FAILURES = 3  # consecutive failures that park the lane
 BREAKER_COOLDOWN_SECS = 600  # ten minutes parked by the breaker
 BATCH_BUDGET_SECS = 25  # one budget shared by a whole batch
-# The progress promise made before each Groq call: the call
-# itself, plus slack for the send and the record afterwards.
+# The progress promise made before each provider call: the
+# call itself, plus slack for the send and the record
+# afterwards.
 PROGRESS_WINDOW_SECS = REQUEST_TIMEOUT + 30
 STATE_FILE = "fast_lane_state.json"
 MAX_CONTEXT_TURNS = 6
@@ -126,6 +157,59 @@ DEFAULT_PERSONA = (
     "markdown). به حافظه، فایل‌ها و ابزارهای صاحب حساب "
     "دسترسی نداری؛ فقط از همین گفت‌وگو جواب بده.")
 
+# The style pack (unification batch): ONE tone, injected
+# identically into both models' prompts, right after the
+# persona — the live test showed the two tiers drifting into
+# two different voices (one played the persona, the next
+# answered as a generic support bot that had never met the
+# owner). The pack is tone only and, like the persona,
+# public repo content: it carries no name and no personal
+# detail; identity comes from the runtime persona setting.
+# It bans the generic-assistant clichés BY PATTERN and never
+# quotes them: a small model parrots what its prompt quotes,
+# so the exact phrases live only in the test that pins their
+# absence from both prompts.
+STYLE_PACK = (
+    "\nلحن و سبک جواب‌ها (در همه‌ی جواب‌ها رعایت کن):\n"
+    "- گرم، صمیمی، کوتاه و خودمانی حرف بزن؛ مثل یک همراهِ "
+    "نزدیک، نه پشتیبانیِ مشتری و نه یک رباتِ رسمی. آینه‌ی "
+    "پیام صاحب باش: پیام کوتاه، جواب کوتاه.\n"
+    "- جمله‌های آماده و کلیشه‌ایِ دستیارهای عمومی را هرگز "
+    "نگو: نه پیشنهادِ کمکِ کلی بعد از سلام، نه اعلامِ "
+    "آمادگیِ رسمی برای جواب‌دادن به هر سؤال، نه ابرازِ "
+    "خوشحالی از آشنا شدن با صاحب — صاحب را از قبل "
+    "می‌شناسی و او هم تو را می‌شناسد.\n"
+    "- کمی شیطنت و بازیگوشیِ گربه‌ای اشکالی ندارد (گاهی "
+    "یک 😸)، ولی زیاده‌روی نکن و به لحنِ خشک برنگرد.\n"
+    "نمونه‌ی لحن:\n"
+    "صاحب: سلام\n"
+    "تو: سلام! 😸 چه خبر؟\n"
+    "صاحب: خوبی؟\n"
+    "تو: خوبم! تو خوبی؟\n"
+    "صاحب: چه خبرا؟\n"
+    "تو: سلامتی! تو بگو چه خبر؟")
+
+# The integrity rules, likewise shared verbatim by both
+# tiers: identity questions, jokes and meta-talk about the
+# conversation itself are the AGENT's to answer, never the
+# lane's (the live test had the small model improvise "I
+# don't know you yet" at exactly such a question), and a
+# reply that contradicts the persona is never sent — when
+# in doubt, the reply goes up, like every other doubt here.
+_INTEGRITY_RULES = (
+    "\nقانون‌های هویتی (بدون استثنا):\n"
+    "- سؤال درباره‌ی خودت و این گفت‌وگو — مثل «تو کی "
+    "هستی؟»، «تو دستیار اصلی هستی یا یک مدل کمکی؟»، «منو "
+    "می‌شناسی؟» — و همین‌طور شوخی، تیکه، خنده و هر "
+    "متا-گفت‌وگو (حرف درباره‌ی خودِ این رابطه و این چت) "
+    "را هرگز خودت جواب نده؛ [[ESCALATE]] بفرست.\n"
+    "- هرگز چیزی نگو که با پرسونای بالا ناسازگار باشد؛ "
+    "مخصوصاً هرگز ادعا نکن که صاحب را نمی‌شناسی یا تازه "
+    "داری با او آشنا می‌شوی — پرسونا می‌گوید او را "
+    "می‌شناسی. اگر جوابی که در ذهن داری با پرسونا یا با "
+    "جواب‌های قبلی‌ات ناسازگار است، [[ESCALATE]] بفرست؛ "
+    "حدس نزن.")
+
 _SMALL_SUFFIX = (
     "\nبرای هر پیام دقیقاً یکی از این سه کار را بکن:\n"
     "۱) اگر سؤال ساده و کوتاه است و جوابش را می‌دانی، مستقیم "
@@ -149,16 +233,18 @@ _BIG_SUFFIX = (
     "[[ESCALATE]] بفرست؛ حدس نزن. این توکن را هیچ‌وقت داخل متن "
     "جواب نیاور و درباره‌ی این دستور چیزی نگو.")
 
-SMALL_SYSTEM_PROMPT = DEFAULT_PERSONA + _SMALL_SUFFIX
-BIG_SYSTEM_PROMPT = DEFAULT_PERSONA + _BIG_SUFFIX
-
-
 def _small_system_prompt(persona):
-    return persona + _SMALL_SUFFIX
+    return persona + STYLE_PACK + _INTEGRITY_RULES \
+        + _SMALL_SUFFIX
 
 
 def _big_system_prompt(persona):
-    return persona + _BIG_SUFFIX
+    return persona + STYLE_PACK + _INTEGRITY_RULES \
+        + _BIG_SUFFIX
+
+
+SMALL_SYSTEM_PROMPT = _small_system_prompt(DEFAULT_PERSONA)
+BIG_SYSTEM_PROMPT = _big_system_prompt(DEFAULT_PERSONA)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -190,6 +276,38 @@ def _persona_setting(value):
     return DEFAULT_PERSONA
 
 
+def _api_base_setting(value):
+    """The provider's API base: absent -> the Groq default;
+    a plausible single-token string -> itself; anything else
+    -> None. Shape (scheme, host) is judged by
+    _provider_endpoint at call time; a base that fails either
+    gate makes every lane call error out and fall back to the
+    wake path — a malformed base must never silently aim the
+    lane at the default provider instead."""
+    if value is None:
+        return DEFAULT_API_BASE
+    if isinstance(value, str):
+        value = value.strip()
+        if value and len(value) <= 200 \
+                and not any(ch.isspace() for ch in value):
+            return value
+    return None
+
+
+def _connection_setting(value):
+    """The registered connection holding the provider key:
+    absent -> custom.groq; a plausible single token -> itself;
+    anything else -> None (calls error out, as above)."""
+    if value is None:
+        return DEFAULT_CONNECTION
+    if isinstance(value, str):
+        value = value.strip()
+        if value and len(value) <= 100 \
+                and not any(ch.isspace() for ch in value):
+            return value
+    return None
+
+
 def load_settings(runtime_dir, config_path=None):
     """The fast-lane settings: the runtime settings.json wins
     over the config file, key by key (the same chain
@@ -198,7 +316,11 @@ def load_settings(runtime_dir, config_path=None):
     a plausible single token, and the persona only when it is
     a plausible non-empty string; anything else falls back to
     the defaults, so a corrupt settings file can never arm the
-    lane, aim it at a nonsense model, or blank its persona."""
+    lane, aim it at a nonsense model, or blank its persona.
+    The provider keys follow the same discipline, except that
+    an implausible stored value yields None — an unusable
+    provider — rather than the default, so a typo can never
+    silently re-aim the lane at Groq."""
     if config_path is None:
         config_path = os.path.join(runtime_dir, "config.json")
     merged = dict(_read_json_object(config_path))
@@ -211,6 +333,10 @@ def load_settings(runtime_dir, config_path=None):
         "model_big": _model_setting(
             merged.get("fast_lane_model_big"), DEFAULT_MODEL_BIG),
         "persona": _persona_setting(merged.get("fast_lane_persona")),
+        "api_base": _api_base_setting(
+            merged.get("fast_lane_api_base")),
+        "connection": _connection_setting(
+            merged.get("fast_lane_connection")),
     }
 
 
@@ -239,17 +365,18 @@ def in_cooldown(runtime_dir, now=None):
 
 
 def note_rate_limited(runtime_dir, now=None):
-    """Park the lane for COOLDOWN_SECS after a Groq 429. The
-    state is a file, not memory, so a poller restart cannot
-    reset the penalty and hammer a rate-limited account. The
-    failure streak restarts too (round-8 nit): the hour-long
-    park is penalty enough, and a kept streak would let one
-    failure right after the cooldown trip the breaker."""
+    """Park the lane for COOLDOWN_SECS after a provider 429.
+    The state is a file, not memory, so a poller restart
+    cannot reset the penalty and hammer a rate-limited
+    account. The failure streak restarts too (round-8 nit):
+    the hour-long park is penalty enough, and a kept streak
+    would let one failure right after the cooldown trip the
+    breaker."""
     now = time.time() if now is None else now
     state = _read_state(runtime_dir)
     state.update({
         "cooldown_until": now + COOLDOWN_SECS,
-        "reason": "groq_429",
+        "reason": "provider_429",
         "noted_at": now,
         "consecutive_failures": 0,
     })
@@ -265,10 +392,10 @@ def failure_streak(runtime_dir):
 
 
 def note_failure(runtime_dir, now=None):
-    """Count one more consecutive Groq failure. At
+    """Count one more consecutive provider failure. At
     BREAKER_FAILURES in a row the lane parks itself for
-    BREAKER_COOLDOWN_SECS (the circuit breaker: a Groq that
-    keeps timing out must not add its timeout to every
+    BREAKER_COOLDOWN_SECS (the circuit breaker: a provider
+    that keeps timing out must not add its timeout to every
     message) and the streak restarts. Returns True when this
     failure parked the lane."""
     now = time.time() if now is None else now
@@ -290,9 +417,10 @@ def note_failure(runtime_dir, now=None):
 
 
 def note_success(runtime_dir):
-    """A Groq call produced a non-error outcome: the failure
-    streak is broken. Writes only when there is a streak to
-    clear, so a healthy lane never touches the state file."""
+    """A provider call produced a non-error outcome: the
+    failure streak is broken. Writes only when there is a
+    streak to clear, so a healthy lane never touches the
+    state file."""
     if failure_streak(runtime_dir):
         state = _read_state(runtime_dir)
         state["consecutive_failures"] = 0
@@ -351,6 +479,23 @@ def eligible(payload, runtime_dir):
     if key is None:
         return False
     if bridge_common.is_key_stopped(runtime_dir, key):
+        return False
+    if bridge_common.route_get(runtime_dir) is not None:
+        # A chat route is active (the chat-access feature):
+        # this message belongs to the destination chat. The
+        # lane has no tools and no forwarding path — answering
+        # it here would answer in the wrong conversation and
+        # swallow a message the destination chat must see.
+        # The normal wake forwards it instead.
+        return False
+    if bridge_common.rename_pending_get(runtime_dir) \
+            is not None:
+        # A chat rename is pending (the worker asked the owner
+        # for a new name): this message is the name input, not
+        # small talk. The lane has no rename path — answering
+        # it here would swallow the name and the rename would
+        # never happen. The full worker reads the pending
+        # rename and applies it instead.
         return False
     return True
 
@@ -429,7 +574,7 @@ def build_context(inbox_path, chat_id, exclude_message_id=None,
     return turns[-limit:]
 
 
-# --- Groq call ------------------------------------------------------------
+# --- Provider call --------------------------------------------------------
 
 # A control token ANYWHERE in a reply makes the whole reply a
 # decision (round-7 B2): models wrap tokens in backticks, bold
@@ -442,6 +587,18 @@ _TOKEN_RE = re.compile(
 # meant to send up: when in doubt, send it up.
 _PARTIAL_TOKEN_RE = re.compile(
     r"\[\s*(ESCALATE|USE_BIG)\s*\]", re.IGNORECASE)
+# A tailed USE_BIG behind a preamble (round-10 follow-up):
+# "Sure! [[USE_BIG: complex]]" slipped past every older check
+# — the full-token regex wants the closing brackets right
+# after the word, and the reduced letters do not START with
+# "usebig" once a preamble stands in front. A bracket-
+# anchored match anywhere catches the shape: the model
+# opened a token bracket and wrote the use-big word,
+# separators and all — a routing ask, not answer text. It is
+# matched on the NFKC-normalised reply, so fullwidth
+# brackets anchor it too.
+_BRACKETED_USE_BIG_RE = re.compile(
+    r"\[\[?\s*USE[\W_]*BIG", re.IGNORECASE)
 
 # Cross-script lookalikes (round-9 nit): NFKC folds width and
 # compatibility variants but NOT homoglyphs — a Cyrillic А or
@@ -453,9 +610,10 @@ _PARTIAL_TOKEN_RE = re.compile(
 # the original text, so ordinary Persian, Russian or Greek
 # answers are never rewritten, only matched against.
 _LOOKALIKE_TO_LATIN = str.maketrans({
-    # Cyrillic: а с е і к о р ѕ х у
+    # Cyrillic: а с е і к о р ѕ т х у в
     "а": "a", "с": "c", "е": "e", "і": "i", "к": "k",
-    "о": "o", "р": "p", "ѕ": "s", "х": "x", "у": "y",
+    "о": "o", "р": "p", "ѕ": "s", "т": "t", "х": "x",
+    "у": "y", "в": "b",
     # Greek: α β ε ι κ ν ο ρ τ υ χ
     "α": "a", "β": "b", "ε": "e", "ι": "i", "κ": "k",
     "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "u",
@@ -512,6 +670,10 @@ def _parse_decision(stripped):
     letters = _decision_letters(stripped)
     if "escalate" in letters:
         return "escalate"
+    if _BRACKETED_USE_BIG_RE.search(
+            unicodedata.normalize(
+                "NFKC", html.unescape(stripped))):
+        return "use_big"
     # Round-9 nit: a USE_BIG dragging a short reason behind
     # it ([[USE BIG: complex]], "USE BIG\nbecause hard",
     # [[USE_BIG_MODEL]]) is the same ask with a tail — the
@@ -531,30 +693,52 @@ def _parse_decision(stripped):
     return None
 
 
-def groq_chat(system_prompt, context, user_text, model,
-              timeout=REQUEST_TIMEOUT):
-    """One Groq chat call. Returns (outcome, text, status):
+def _provider_endpoint(api_base):
+    """(chat-completions URL, allowed hosts) for an API base,
+    or None when the base is unusable. The hosts are derived
+    from the base itself, so the credential surrogate can
+    only ever be sent to the configured provider's host."""
+    if not isinstance(api_base, str) or not api_base:
+        return None
+    parts = urllib.parse.urlsplit(api_base)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return (api_base.rstrip("/") + "/chat/completions",
+            [parts.hostname])
+
+
+def provider_chat(system_prompt, context, user_text, model,
+                  api_base=DEFAULT_API_BASE,
+                  connection=DEFAULT_CONNECTION,
+                  timeout=REQUEST_TIMEOUT):
+    """One provider chat call. Returns (outcome, text, status):
     outcome is "answer" (text is the reply), "use_big",
     "escalate", or "error" (status is the HTTP code when one
     was seen, else None). A reply carrying a control token
     anywhere is a decision, never an answer: the rest of such
     a reply is discarded here so it can never reach the owner.
+    An unusable api_base or connection is an error like any
+    other: the message falls back to the normal wake path.
     """
     if not HAVE_MUSE_CREDENTIALS or add_surrogate_to_request is None:
         return "error", None, None
+    endpoint = _provider_endpoint(api_base)
+    if endpoint is None or not connection:
+        return "error", None, None
+    url, hosts = endpoint
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(context)
     messages.append({"role": "user", "content": user_text})
     body = {"model": model, "messages": messages,
             "max_tokens": MAX_TOKENS}
     request = urllib.request.Request(
-        GROQ_URL, data=json.dumps(body).encode("utf-8"),
+        url, data=json.dumps(body).encode("utf-8"),
         method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("User-Agent", USER_AGENT)
     try:
         add_surrogate_to_request(
-            request, GROQ_CREDENTIAL, allowed_hosts=GROQ_HOSTS)
+            request, connection, allowed_hosts=hosts)
     except Exception:  # noqa: BLE001 - no credential, no lane
         return "error", None, None
     opener = urllib.request.build_opener(_NoRedirect())
@@ -635,6 +819,14 @@ def _agent_owns(handled_path, key, now):
 
 
 def _send_stopped(result):
+    # telegram.send_text returns a list of per-chunk results;
+    # send_rich / edit_rich return the single call dict. Both
+    # shapes carry the delivery path's stop suppression the
+    # same way: a truthy "stopped" on the inner result.
+    if isinstance(result, dict):
+        inner = result.get("result")
+        return isinstance(inner, dict) \
+            and bool(inner.get("stopped"))
     if isinstance(result, list):
         for item in result:
             if isinstance(item, dict) \
@@ -642,6 +834,92 @@ def _send_stopped(result):
                     and item["result"].get("stopped"):
                 return True
     return False
+
+
+# --- Delivery -----------------------------------------------------------
+
+# When the claim ceremony ran, its placeholder record lands
+# a beat after the ceremony starts (the signal thread writes
+# it once the draft call returns), while the provider may
+# answer first. The delivery waits — briefly, and only in
+# that case — for the record that says WHICH surface the
+# answer must land on (a streaming draft to finalize, or a
+# real placeholder message to edit). The cap keeps a dead
+# signal thread from taxing the answer: past it, the rich
+# final goes out as if no ceremony had run.
+CEREMONY_RECORD_WAIT_SECS = 2.0
+CEREMONY_RECORD_POLL_SECS = 0.025
+
+
+def _placeholder_record(runtime_dir, key):
+    """The poller's claim-time placeholder record for this
+    key (runtime/placeholders.json): {"draft_id": id} when a
+    thinking draft is streaming for the turn, or
+    {"placeholder_message_id": id} when the draft failed and
+    a real placeholder message went out instead. None when
+    no ceremony ran for the key or the record is not there
+    (yet). The file is the poller's; the lane only reads it,
+    exactly like the scan does."""
+    data = bridge_common.load_json_file(
+        os.path.join(runtime_dir, "placeholders.json"))
+    if not isinstance(data, dict):
+        return None
+    record = data.get(key)
+    return record if isinstance(record, dict) else None
+
+
+def _await_placeholder_record(runtime_dir, key):
+    deadline = time.time() + CEREMONY_RECORD_WAIT_SECS
+    while True:
+        record = _placeholder_record(runtime_dir, key)
+        if record is not None or time.time() >= deadline:
+            return record
+        time.sleep(CEREMONY_RECORD_POLL_SECS)
+
+
+def _deliver_answer(runtime_dir, chat_id, message_id, key, text,
+                    log, wait_for_record=False):
+    """Deliver a lane answer on the same surface the worker's
+    answers use (the unification batch — a lane answer used
+    to arrive as a bare plain message while the agent's
+    answers stream into a thinking draft and land rich):
+
+    - the ceremony fell back to a real placeholder message
+      -> the answer EDITS that message in place (the
+      worker's placeholder flow), never a second message
+      next to it;
+    - otherwise -> one rich message finalizing the turn's
+      thinking draft (draft_id == message_id), threaded to
+      the source message;
+    - the rich path failing -> the plain HTML send, the
+      lane's original delivery, so a rich outage costs the
+      formatting, never the answer.
+
+    Returns the delivery result (the caller honours its stop
+    suppression); raises only when every path failed."""
+    rtl = bridge_common.locale_is_rtl(runtime_dir=runtime_dir)
+    record = _placeholder_record(runtime_dir, key)
+    if record is None and wait_for_record:
+        record = _await_placeholder_record(runtime_dir, key)
+    ph_id = record.get("placeholder_message_id") if record \
+        else None
+    if isinstance(ph_id, int) and not isinstance(ph_id, bool):
+        try:
+            return telegram.edit_rich(
+                chat_id, ph_id, text, rtl=rtl)
+        except Exception as exc:  # noqa: BLE001 - send fresh instead
+            log(f"fast lane: placeholder edit failed for "
+                f"{key}: {exc}; sending a fresh message")
+    try:
+        return telegram.send_rich(
+            chat_id, text, reply_to=message_id, rtl=rtl,
+            draft_id=message_id)
+    except Exception as exc:  # noqa: BLE001 - rich failed: HTML send
+        log(f"fast lane: rich send failed for {key}: {exc}; "
+            f"falling back to the HTML send")
+        return telegram.send_text(
+            chat_id, text, reply_to=message_id,
+            parse_mode="HTML")
 
 
 # --- The attempt ------------------------------------------------------------
@@ -653,10 +931,10 @@ def _over_budget(budget_deadline):
 
 def _refresh_progress(progress):
     """Promise the poller's heartbeat another
-    PROGRESS_WINDOW_SECS before a Groq call, so a slow call
-    never lets the heartbeat go stale mid-attempt (round-7
-    B4). Bookkeeping only: a failing callback must never
-    break the lane."""
+    PROGRESS_WINDOW_SECS before a provider call, so a slow
+    call never lets the heartbeat go stale mid-attempt
+    (round-7 B4). Bookkeeping only: a failing callback must
+    never break the lane."""
     if progress is not None:
         try:
             progress(PROGRESS_WINDOW_SECS)
@@ -666,7 +944,7 @@ def _refresh_progress(progress):
 
 def attempt(runtime_dir, inbox_path, handled_path, chat_id, payload,
             settings=None, log=None, now=None, progress=None,
-            budget_deadline=None):
+            budget_deadline=None, ceremony=None):
     """Try to answer one claimed owner payload through the
     lane. Returns True when the message is fully dealt with
     and the wake must be suppressed (answered by the lane, or
@@ -675,10 +953,22 @@ def attempt(runtime_dir, inbox_path, handled_path, chat_id, payload,
     case the lane has sent nothing and marked nothing.
 
     `progress` (the poller's deadline refresher) is called
-    before every Groq call, and `budget_deadline` (an absolute
-    time shared by the whole batch) makes the remaining
-    messages of a batch skip the lane once the batch budget
-    is spent — the lane must never stall the poll loop."""
+    before every provider call, and `budget_deadline` (an
+    absolute time shared by the whole batch) makes the
+    remaining messages of a batch skip the lane once the
+    batch budget is spent — the lane must never stall the
+    poll loop.
+
+    `ceremony` (the poller's claim-ceremony starter) is
+    called exactly once, with (chat_id, message_id), once
+    the lane has actually engaged — every gate passed, just
+    before the first provider call — so the reaction, the
+    thinking draft and the typing indicator run WHILE the
+    provider thinks, on the same surface the normal signal
+    path gives the worker. Whatever the lane then decides,
+    the ceremony is already the turn's own: an answer
+    finalizes its draft, and an escalation hands the worker
+    a turn whose draft is already streaming."""
     def _log(text):
         if log is not None:
             log(text)
@@ -699,14 +989,28 @@ def attempt(runtime_dir, inbox_path, handled_path, chat_id, payload,
         _log("fast lane: the batch budget is spent; message "
              "takes the normal path")
         return False
+    # The lane is engaged: start the claim ceremony now, in
+    # parallel with everything below (the poller's starter
+    # only spawns the signal thread). Best-effort like every
+    # signal: a dead ceremony costs the surface, never the
+    # answer, and never the message.
+    if ceremony is not None:
+        try:
+            ceremony(payload.get("chat_id") or chat_id,
+                     payload.get("message_id"))
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            _log(f"fast lane: claim ceremony failed for {key}: "
+                 f"{exc}")
     context = build_context(
         inbox_path, chat_id,
         exclude_message_id=payload.get("message_id"))
     user_text = payload["text"]
     _refresh_progress(progress)
-    outcome, text, status = groq_chat(
+    outcome, text, status = provider_chat(
         _small_system_prompt(settings["persona"]), context,
-        user_text, settings["model_small"])
+        user_text, settings["model_small"],
+        api_base=settings["api_base"],
+        connection=settings["connection"])
     model_used = settings["model_small"]
     if outcome == "use_big":
         if _over_budget(budget_deadline):
@@ -714,18 +1018,20 @@ def attempt(runtime_dir, inbox_path, handled_path, chat_id, payload,
                  "the big call; message takes the normal path")
             return False
         _refresh_progress(progress)
-        outcome, text, status = groq_chat(
+        outcome, text, status = provider_chat(
             _big_system_prompt(settings["persona"]), context,
-            user_text, settings["model_big"])
+            user_text, settings["model_big"],
+            api_base=settings["api_base"],
+            connection=settings["connection"])
         model_used = settings["model_big"]
     if outcome == "error":
         if status == 429:
             note_rate_limited(runtime_dir, now=now)
-            _log("fast lane: Groq rate-limited (429); "
+            _log("fast lane: provider rate-limited (429); "
                  "cooling down for an hour")
         else:
             parked = note_failure(runtime_dir, now=now)
-            _log(f"fast lane: Groq call failed (status "
+            _log(f"fast lane: provider call failed (status "
                  f"{status}); message takes the normal path"
                  + ("; failure breaker parked the lane"
                     if parked else ""))
@@ -738,12 +1044,12 @@ def attempt(runtime_dir, inbox_path, handled_path, chat_id, payload,
         # (round-7 B1): not an answer, and `text` is None —
         # sending it would deliver the literal text "None"
         # and lose the message. Fall back to the wake.
-        _log(f"fast lane: unexpected Groq outcome {outcome!r}; "
-             f"message takes the normal path")
+        _log(f"fast lane: unexpected provider outcome "
+             f"{outcome!r}; message takes the normal path")
         return False
-    # The owner may have cancelled this turn while Groq was
-    # thinking: never send, but the wake stays suppressed —
-    # the stop flow owns the message now.
+    # The owner may have cancelled this turn while the
+    # provider was thinking: never send, but the wake stays
+    # suppressed — the stop flow owns the message now.
     if bridge_common.is_key_stopped(runtime_dir, key):
         _mark_handled(handled_path, key, log=_log)
         _log(f"fast lane: {key} stopped during the call; "
@@ -757,9 +1063,9 @@ def attempt(runtime_dir, inbox_path, handled_path, chat_id, payload,
         return False
     target = payload.get("chat_id") or chat_id
     try:
-        result = telegram.send_text(
-            target, text, reply_to=payload.get("message_id"),
-            parse_mode="HTML")
+        result = _deliver_answer(
+            runtime_dir, target, payload.get("message_id"), key,
+            text, _log, wait_for_record=ceremony is not None)
     except Exception as exc:  # noqa: BLE001 - send failed: wake instead
         _log(f"fast lane: send failed for {key}: {exc}; "
              f"message takes the normal path")

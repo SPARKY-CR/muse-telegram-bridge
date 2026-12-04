@@ -1,15 +1,17 @@
-"""Tests for the Groq fast lane: poller/fast_lane.py (the
+"""Tests for the fast lane: poller/fast_lane.py (the
 pre-wake lane), the /fast control command, and the settings
 plumbing behind them.
 
-The Groq HTTP call is fully mocked (a fake opener plus a fake
-credential surrogate): no test touches the real network. Sends
-go through a fake telegram.send_text that records its calls.
+The provider HTTP call is fully mocked (a fake opener plus a
+fake credential surrogate): no test touches the real network.
+Sends go through a fake telegram.send_text that records its
+calls.
 """
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -64,8 +66,9 @@ class _FakeResponse:
 
 
 class _FakeOpener:
-    """Scripted Groq transport. Each script entry is one of
-    ("content", text), ("http", code), ("raise", exception)."""
+    """Scripted provider transport. Each script entry is one
+    of ("content", text), ("http", code), ("raise",
+    exception)."""
 
     def __init__(self, script):
         self.script = list(script)
@@ -74,7 +77,8 @@ class _FakeOpener:
     def open(self, request, timeout=None):
         self.requests.append(request)
         if not self.script:
-            raise AssertionError("Groq called more often than scripted")
+            raise AssertionError(
+                "Provider called more often than scripted")
         action = self.script.pop(0)
         if action[0] == "content":
             return _FakeResponse(_groq_payload(action[1]))
@@ -96,8 +100,8 @@ def _fake_surrogate(request, credential_name, *, entry_name="access_token",
 
 
 class FastLaneCase(unittest.TestCase):
-    """Temp runtime + inbox + handled, fast lane enabled, Groq
-    and Telegram sends mocked."""
+    """Temp runtime + inbox + handled, fast lane enabled, the
+    provider call and Telegram sends mocked."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -106,21 +110,33 @@ class FastLaneCase(unittest.TestCase):
         self.handled = os.path.join(self.dir, "handled.txt")
         self._write_settings({"fast_lane": True})
         self.sends = []
+        self.rich_calls = []
+        self.plain_sends = []
+        self.edits = []
+        self.rich_error = None
+        self.rich_result = None
         self.opener = None
         self._patches = [
             # Hermetic (round-7 B5): the suite must not depend
             # on the host having the Muse credential helpers —
-            # without this patch, groq_chat bails before the
+            # without this patch, provider_chat bails before the
             # mocked transport on any machine without /opt/muse
             # and these tests fail there (CI included).
             mock.patch.object(fast_lane, "HAVE_MUSE_CREDENTIALS",
                               True),
             mock.patch.object(fast_lane, "add_surrogate_to_request",
-                              _fake_surrogate),
+                              self._surrogate()),
             mock.patch.object(telegram, "send_text", self._fake_send),
+            mock.patch.object(telegram, "send_rich",
+                              self._fake_send_rich),
+            mock.patch.object(telegram, "edit_rich",
+                              self._fake_edit_rich),
         ]
         for patch in self._patches:
             patch.start()
+
+    def _surrogate(self):
+        return _fake_surrogate
 
     def tearDown(self):
         for patch in self._patches:
@@ -137,7 +153,34 @@ class FastLaneCase(unittest.TestCase):
         self.sends.append({"chat_id": chat_id, "text": text,
                            "reply_to": reply_to,
                            "parse_mode": parse_mode})
+        self.plain_sends.append({"chat_id": chat_id, "text": text,
+                                 "reply_to": reply_to,
+                                 "parse_mode": parse_mode})
         return [{"ok": True, "result": {"message_id": 900}}]
+
+    def _fake_send_rich(self, chat_id, text, reply_to=None,
+                        rtl=False, draft_id=None, **kwargs):
+        self.rich_calls.append({"chat_id": chat_id, "text": text,
+                                "reply_to": reply_to, "rtl": rtl,
+                                "draft_id": draft_id})
+        if self.rich_error is not None:
+            raise self.rich_error
+        if self.rich_result is not None:
+            return self.rich_result
+        self.sends.append({"chat_id": chat_id, "text": text,
+                           "reply_to": reply_to, "rich": True,
+                           "draft_id": draft_id})
+        return {"ok": True, "result": {"message_id": 900}}
+
+    def _fake_edit_rich(self, chat_id, message_id, text, rtl=False,
+                        **kwargs):
+        self.edits.append({"chat_id": chat_id,
+                           "message_id": message_id, "text": text,
+                           "rtl": rtl})
+        self.sends.append({"chat_id": chat_id, "text": text,
+                           "reply_to": None,
+                           "edit_id": message_id})
+        return {"ok": True, "result": {"message_id": message_id}}
 
     def _script_groq(self, script):
         self.opener = _FakeOpener(script)
@@ -199,6 +242,48 @@ class TestSettings(unittest.TestCase):
             self.assertTrue(settings["enabled"])
             self.assertEqual(settings["model_small"], "custom/small-1")
             self.assertEqual(settings["model_big"], "custom/big-9")
+
+    def test_provider_defaults_are_groq(self):
+        with tempfile.TemporaryDirectory() as d:
+            settings = fast_lane.load_settings(d)
+            self.assertEqual(settings["api_base"],
+                             "https://api.groq.com/openai/v1")
+            self.assertEqual(settings["connection"], "custom.groq")
+
+    def test_provider_comes_from_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "settings.json"), "w") as f:
+                json.dump({"fast_lane_api_base":
+                           "https://llm.example.net/v1",
+                           "fast_lane_connection": "custom.other"}, f)
+            settings = fast_lane.load_settings(d)
+            self.assertEqual(settings["api_base"],
+                             "https://llm.example.net/v1")
+            self.assertEqual(settings["connection"], "custom.other")
+
+    def test_implausible_api_base_is_unusable(self):
+        # A stored base that is not even a plausible string is
+        # dropped to None at load time; a plausible string with
+        # a malformed shape is rejected by the endpoint builder
+        # (TestProviderEndpoint). Either way the lane's calls
+        # error out and the message takes the normal path —
+        # never a silent call to the default provider instead.
+        for junk in ("", "   ", "has space", 123, ["https://x"]):
+            with tempfile.TemporaryDirectory() as d:
+                with open(os.path.join(d, "settings.json"), "w") as f:
+                    json.dump({"fast_lane_api_base": junk}, f)
+                self.assertIsNone(
+                    fast_lane.load_settings(d)["api_base"],
+                    repr(junk))
+
+    def test_implausible_connection_is_unusable(self):
+        for junk in ("", "   ", "has space", 42, ["custom.groq"]):
+            with tempfile.TemporaryDirectory() as d:
+                with open(os.path.join(d, "settings.json"), "w") as f:
+                    json.dump({"fast_lane_connection": junk}, f)
+                self.assertIsNone(
+                    fast_lane.load_settings(d)["connection"],
+                    repr(junk))
 
     def test_config_is_fallback_and_settings_win(self):
         with tempfile.TemporaryDirectory() as d:
@@ -354,8 +439,14 @@ class TestAttemptDecisions(FastLaneCase):
         self.assertTrue(self._attempt(payload))
         self.assertEqual(len(self.sends), 1)
         self.assertEqual(self.sends[0]["text"], "سلام! خوبم، تو چطوری؟")
-        self.assertEqual(self.sends[0]["parse_mode"], "HTML")
+        # The answer goes out through the rich path (the
+        # unification batch): it finalizes the message's
+        # thinking draft and threads to the source message,
+        # and the plain HTML send is not touched.
+        self.assertTrue(self.sends[0]["rich"])
+        self.assertEqual(self.sends[0]["draft_id"], 10)
         self.assertEqual(self.sends[0]["reply_to"], 10)
+        self.assertEqual(self.plain_sends, [])
         self.assertNotIn("[[", self.sends[0]["text"])
         self.assertIn(f"{OWNER}:10", self._handled_keys())
         records = self._records()
@@ -661,6 +752,122 @@ class TestAttemptDecisions(FastLaneCase):
         self.assertEqual(
             request.full_url,
             "https://api.groq.com/openai/v1/chat/completions")
+
+
+class TestProviderEndpoint(unittest.TestCase):
+    def test_default_base_builds_the_groq_endpoint(self):
+        self.assertEqual(
+            fast_lane._provider_endpoint(fast_lane.DEFAULT_API_BASE),
+            ("https://api.groq.com/openai/v1/chat/completions",
+             ["api.groq.com"]))
+
+    def test_custom_base_builds_a_custom_endpoint(self):
+        self.assertEqual(
+            fast_lane._provider_endpoint(
+                "https://llm.example.net/v1"),
+            ("https://llm.example.net/v1/chat/completions",
+             ["llm.example.net"]))
+
+    def test_trailing_slash_and_port(self):
+        # The allowed host is the URL's hostname: no port, and
+        # a trailing slash on the base never doubles the path.
+        self.assertEqual(
+            fast_lane._provider_endpoint(
+                "https://llm.example.net:8443/v1/"),
+            ("https://llm.example.net:8443/v1/chat/completions",
+             ["llm.example.net"]))
+
+    def test_malformed_bases_have_no_endpoint(self):
+        for junk in (None, "", "not a url", "ftp://example.net/v1",
+                     "https://", "example.net/v1"):
+            self.assertIsNone(fast_lane._provider_endpoint(junk),
+                              repr(junk))
+
+
+class TestCustomProvider(FastLaneCase):
+    """A non-default provider: the call must go to the
+    configured base, carry the configured connection's
+    surrogate, and derive allowed_hosts from the base — the
+    lane is not welded to Groq."""
+
+    def _surrogate(self):
+        def record(request, credential_name, *,
+                   entry_name="access_token", allowed_hosts):
+            self.surrogate_calls.append(
+                (credential_name, list(allowed_hosts)))
+            request.add_header("Authorization", "Bearer test-surrogate")
+        return record
+
+    def setUp(self):
+        self.surrogate_calls = []
+        super().setUp()
+
+    def _provider_settings(self, **extra):
+        data = {"fast_lane": True,
+                "fast_lane_api_base": "https://llm.example.net/v1",
+                "fast_lane_connection": "custom.other"}
+        data.update(extra)
+        self._write_settings(data)
+
+    def test_call_goes_to_the_custom_provider(self):
+        self._provider_settings()
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(
+            self.opener.requests[0].full_url,
+            "https://llm.example.net/v1/chat/completions")
+        self.assertEqual(self.surrogate_calls,
+                         [("custom.other", ["llm.example.net"])])
+        self.assertEqual(len(self.sends), 1)
+
+    def test_trailing_slash_base_builds_one_url(self):
+        self._provider_settings(
+            fast_lane_api_base="https://llm.example.net/v1/")
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(
+            self.opener.requests[0].full_url,
+            "https://llm.example.net/v1/chat/completions")
+
+    def test_malformed_api_base_falls_back_without_a_call(self):
+        self._provider_settings(fast_lane_api_base="not a url")
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(_payload(update)))
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(self.surrogate_calls, [])
+        self.assertEqual(self.sends, [])
+        self.assertEqual(self._handled_keys(), set())
+
+    def test_wrong_scheme_api_base_falls_back_without_a_call(self):
+        # A plausible string (so it survives settings) whose
+        # shape the endpoint builder rejects: not http(s).
+        self._provider_settings(
+            fast_lane_api_base="ftp://llm.example.net/v1")
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(_payload(update)))
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(self.surrogate_calls, [])
+        self.assertEqual(self.sends, [])
+        self.assertEqual(self._handled_keys(), set())
+
+    def test_implausible_connection_falls_back_without_a_call(self):
+        self._provider_settings(fast_lane_connection="has space")
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(_payload(update)))
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(self.surrogate_calls, [])
+        self.assertEqual(self.sends, [])
+        self.assertEqual(self._handled_keys(), set())
 
 
 class TestAttemptFailures(FastLaneCase):
@@ -1061,6 +1268,404 @@ class TestFastCommand(unittest.TestCase):
             config_path=config_path)
         self.assertEqual(self._stored().get("fast_lane"), False)
         self.assertFalse(fast_lane.load_settings(self.dir)["enabled"])
+
+
+class TestStylePack(unittest.TestCase):
+    """The unification batch: one style pack and one set of
+    integrity rules, injected identically into BOTH models'
+    prompts. The pack is public repo content (like the
+    persona): tone only, no personal detail — identity comes
+    from the runtime persona setting. The clichés the pack
+    bans are named here, in the test, precisely so the test
+    can pin their ABSENCE from the prompts: a small model
+    parrots what its prompt quotes, so the pack bans the
+    pattern in words and never quotes the phrases."""
+
+    CLICHES = (
+        "چطور می‌تونم کمکتون کنم",
+        "چطور می‌توانم کمکتان کنم",
+        "حاضرم به هر سوالت پاسخ بدم",
+        "حاضرم به هر سؤالتان پاسخ دهم",
+        "تو رو نمی‌شناسم",
+        "شما را نمی‌شناسم",
+        "هنوز نمی‌شناسمت",
+    )
+
+    def test_style_pack_injected_identically_into_both(self):
+        small = fast_lane._small_system_prompt("پرسونای تست")
+        big = fast_lane._big_system_prompt("پرسونای تست")
+        self.assertIn(fast_lane.STYLE_PACK, small)
+        self.assertIn(fast_lane.STYLE_PACK, big)
+        # Same pack, same place: right after the persona in
+        # both, so neither tier can drift into its own voice.
+        self.assertEqual(small.index(fast_lane.STYLE_PACK),
+                         big.index(fast_lane.STYLE_PACK))
+        self.assertIn(fast_lane.STYLE_PACK,
+                      fast_lane.SMALL_SYSTEM_PROMPT)
+        self.assertIn(fast_lane.STYLE_PACK,
+                      fast_lane.BIG_SYSTEM_PROMPT)
+
+    def test_integrity_rules_injected_into_both(self):
+        small = fast_lane._small_system_prompt("پرسونای تست")
+        big = fast_lane._big_system_prompt("پرسونای تست")
+        self.assertIn(fast_lane._INTEGRITY_RULES, small)
+        self.assertIn(fast_lane._INTEGRITY_RULES, big)
+        self.assertEqual(small.index(fast_lane._INTEGRITY_RULES),
+                         big.index(fast_lane._INTEGRITY_RULES))
+
+    def test_no_forbidden_cliche_in_either_prompt(self):
+        for prompt in (fast_lane.SMALL_SYSTEM_PROMPT,
+                       fast_lane.BIG_SYSTEM_PROMPT):
+            for phrase in self.CLICHES:
+                self.assertNotIn(phrase, prompt)
+
+    def test_style_pack_bans_the_pattern_and_shows_examples(self):
+        self.assertIn("کلیشه", fast_lane.STYLE_PACK)
+        self.assertIn("نمونه‌ی لحن", fast_lane.STYLE_PACK)
+        self.assertIn("صاحب: سلام", fast_lane.STYLE_PACK)
+
+    def test_integrity_rules_cover_identity_jokes_contradiction(self):
+        rules = fast_lane._INTEGRITY_RULES
+        self.assertIn("تو کی هستی", rules)
+        self.assertIn("شوخی", rules)
+        self.assertIn("ناسازگار", rules)
+        self.assertIn("[[ESCALATE]]", rules)
+
+
+class TestDecisionTails(FastLaneCase):
+    """The round-10 leftover tails, closed in the unification
+    batch: a tailed USE_BIG hiding behind a preamble, the two
+    Cyrillic lookalikes the fold map missed (т, в), and the
+    prefix-rule cap boundary."""
+
+    def _assert_small_reply_uses_big(self, reply):
+        self._script_groq([("content", reply),
+                           ("content", "جواب کامل")])
+        update = _update(1, 10, "سؤال سخت")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(len(self.opener.requests), 2)
+        self.assertEqual(self.sends[0]["text"], "جواب کامل")
+
+    def _assert_small_reply_escalates(self, reply):
+        self._script_groq([("content", reply)])
+        update = _update(1, 10, "یادآوری کن")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(_payload(update)))
+        self.assertEqual(self.sends, [])
+        self.assertEqual(self._handled_keys(), set())
+        self.assertEqual(self._records(), [])
+
+    def test_use_big_bracketed_after_a_preamble_uses_big(self):
+        # Round-10 nit (a): the full-token regex wants the
+        # closing brackets right after the word and the
+        # reduced letters do not START with "usebig" once a
+        # preamble is in front, so this shape reached the
+        # owner as answer text.
+        self._assert_small_reply_uses_big(
+            "Sure! [[USE_BIG: complex]]")
+
+    def test_use_big_bracketed_mid_reply_uses_big(self):
+        self._assert_small_reply_uses_big(
+            "باشه، این یکی سخته [[USE_BIG: استدلال می‌خواهد]]")
+
+    def test_cyrillic_te_token_escalates(self):
+        # The Т below is Cyrillic (U+0422): before the fold
+        # map learned т→t, the reduced letters spelled
+        # "escalaтe" and the token leaked as an answer.
+        self._assert_small_reply_escalates("[[ESCALA\u0422E]]")
+
+    def test_cyrillic_ve_use_big_uses_big(self):
+        # The В below is Cyrillic (U+0412): в→b folds the
+        # reduced letters to "usebig".
+        self._assert_small_reply_uses_big("[[USE_\u0412IG]]")
+
+
+class TestDecisionBoundaries(unittest.TestCase):
+    """The prefix rule's cap, pinned at the exact boundary:
+    40 reduced letters still route up, 41 stay an answer.
+    A <= flipped to < (or the cap fattened) goes red here."""
+
+    def test_use_big_prefix_at_exactly_40_letters_routes_up(self):
+        reply = "USEBIG " + "a" * 34
+        self.assertEqual(
+            len(fast_lane._decision_letters(reply)), 40)
+        self.assertEqual(fast_lane._parse_decision(reply),
+                         "use_big")
+
+    def test_use_big_prefix_at_41_letters_stays_an_answer(self):
+        reply = "USEBIG " + "a" * 35
+        self.assertEqual(
+            len(fast_lane._decision_letters(reply)), 41)
+        self.assertIsNone(fast_lane._parse_decision(reply))
+
+
+class TestRichDelivery(FastLaneCase):
+    """Lane answers go out the worker's way: a rich message
+    that finalizes the thinking draft — or, when the claim
+    ceremony had to fall back to a real placeholder message,
+    an edit of that placeholder in place. Only a rich
+    failure drops to the plain HTML send."""
+
+    def _write_placeholders(self, data):
+        with open(os.path.join(self.dir, "placeholders.json"),
+                  "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def test_answer_is_sent_rich_and_finalizes_the_draft(self):
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(len(self.rich_calls), 1)
+        call = self.rich_calls[0]
+        self.assertEqual(call["chat_id"], OWNER)
+        self.assertEqual(call["reply_to"], 10)
+        self.assertEqual(call["draft_id"], 10)
+        self.assertEqual(self.plain_sends, [])
+        self.assertEqual(self.edits, [])
+        self.assertEqual(
+            self._records()[0]["groq_lane_record"]["answer"],
+            "جواب")
+
+    def test_rich_failure_falls_back_to_the_html_send(self):
+        self.rich_error = RuntimeError("rich is down")
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(len(self.rich_calls), 1)
+        self.assertEqual(len(self.plain_sends), 1)
+        self.assertEqual(self.plain_sends[0]["text"], "جواب")
+        self.assertEqual(self.plain_sends[0]["parse_mode"], "HTML")
+        self.assertEqual(self.plain_sends[0]["reply_to"], 10)
+        self.assertIn(f"{OWNER}:10", self._handled_keys())
+        self.assertEqual(len(self._records()), 1)
+
+    def test_placeholder_message_is_edited_in_place(self):
+        # The claim ceremony's draft failed and a real
+        # placeholder message went out instead: the lane's
+        # answer edits THAT message (the worker's placeholder
+        # flow), never a second message next to it.
+        self._write_placeholders(
+            {f"{OWNER}:10": {"placeholder_message_id": 555}})
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(len(self.edits), 1)
+        self.assertEqual(self.edits[0]["chat_id"], OWNER)
+        self.assertEqual(self.edits[0]["message_id"], 555)
+        self.assertEqual(self.edits[0]["text"], "جواب")
+        self.assertEqual(self.rich_calls, [])
+        self.assertEqual(self.plain_sends, [])
+
+    def test_draft_record_still_sends_the_rich_final(self):
+        self._write_placeholders({f"{OWNER}:10": {"draft_id": 10}})
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertEqual(len(self.rich_calls), 1)
+        self.assertEqual(self.edits, [])
+
+    def test_stopped_rich_result_suppresses_the_answer(self):
+        # The delivery path itself suppressed the send (the
+        # turn was stopped between the lane's check and the
+        # send): the wake stays suppressed, nothing is
+        # recorded, exactly like the plain send's stopped
+        # result.
+        self.rich_result = {"ok": True,
+                            "result": {"stopped": True}}
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(_payload(update)))
+        self.assertIn(f"{OWNER}:10", self._handled_keys())
+        self.assertEqual(self._records(), [])
+
+
+class _OrderOpener(_FakeOpener):
+    """A scripted opener that records when the provider is
+    actually called, for ceremony-ordering assertions."""
+
+    def __init__(self, script, events):
+        super().__init__(script)
+        self._events = events
+
+    def open(self, request, timeout=None):
+        self._events.append("provider")
+        return super().open(request, timeout=timeout)
+
+
+class TestCeremony(FastLaneCase):
+    """The claim-time ceremony: for a message the lane
+    actually engages, the poller's ceremony callback fires
+    exactly once, before the provider call, so the reaction
+    and the thinking draft run while the provider thinks.
+    Escalation hands the message back with the ceremony
+    already running — the clean handoff."""
+
+    def setUp(self):
+        super().setUp()
+        # The fake ceremonies below write no placeholder
+        # record (except the one test that does), so the
+        # delivery must not sit out the record wait.
+        patch = mock.patch.object(
+            fast_lane, "CEREMONY_RECORD_WAIT_SECS", 0)
+        patch.start()
+        self._patches.append(patch)
+
+    def _script_ordered(self, script, events):
+        opener = _OrderOpener(script, events)
+        patch = mock.patch.object(
+            urllib.request, "build_opener",
+            lambda *a, **k: opener)
+        patch.start()
+        self._patches.append(patch)
+        return opener
+
+    def test_ceremony_fires_once_before_the_provider_call(self):
+        events = []
+
+        def ceremony(chat_id, message_id):
+            events.append(("ceremony", chat_id, message_id))
+
+        self._script_ordered([("content", "جواب")], events)
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(
+            _payload(update), ceremony=ceremony))
+        self.assertEqual(events[0], ("ceremony", OWNER, 10))
+        self.assertEqual(events[1], "provider")
+        self.assertEqual(
+            [e for e in events if e != "provider"],
+            [("ceremony", OWNER, 10)])
+
+    def test_ceremony_never_fires_when_the_lane_is_off(self):
+        self._write_settings({"fast_lane": False})
+        self._script_groq([("content", "جواب")])
+        calls = []
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(
+            _payload(update),
+            ceremony=lambda c, m: calls.append((c, m))))
+        self.assertEqual(calls, [])
+
+    def test_ceremony_never_fires_for_an_ineligible_message(self):
+        calls = []
+        update = _update(1, 10, "/note سلام")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(
+            _payload(update),
+            ceremony=lambda c, m: calls.append((c, m))))
+        self.assertEqual(calls, [])
+
+    def test_ceremony_never_fires_when_the_budget_is_spent(self):
+        self._script_groq([("content", "جواب")])
+        calls = []
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(
+            _payload(update),
+            ceremony=lambda c, m: calls.append((c, m)),
+            budget_deadline=time.time() - 1))
+        self.assertEqual(calls, [])
+
+    def test_ceremony_fires_on_the_escalate_handoff(self):
+        # Escalate returns False (the wake proceeds), but the
+        # ceremony already started: the worker wakes into a
+        # draft that is already streaming.
+        self._script_groq([("content", "[[ESCALATE]]")])
+        calls = []
+        update = _update(1, 10, "فایل جزوه‌ام را بفرست")
+        self._append_inbox(update)
+        self.assertFalse(self._attempt(
+            _payload(update),
+            ceremony=lambda c, m: calls.append((c, m))))
+        self.assertEqual(calls, [(OWNER, 10)])
+        self.assertEqual(self.sends, [])
+        self.assertEqual(self._handled_keys(), set())
+
+    def test_a_failing_ceremony_never_breaks_the_lane(self):
+        def ceremony(chat_id, message_id):
+            raise RuntimeError("signal thread died")
+
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(
+            _payload(update), ceremony=ceremony))
+        self.assertEqual(len(self.rich_calls), 1)
+
+    def test_ceremony_placeholder_record_routes_to_the_edit(self):
+        # The ceremony ran and its draft failed, so it left a
+        # placeholder record: the delivery reads the record
+        # and edits the placeholder instead of sending rich.
+        def ceremony(chat_id, message_id):
+            with open(os.path.join(self.dir, "placeholders.json"),
+                      "w", encoding="utf-8") as f:
+                json.dump({f"{OWNER}:10":
+                           {"placeholder_message_id": 555}}, f)
+
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        self.assertTrue(self._attempt(
+            _payload(update), ceremony=ceremony))
+        self.assertEqual(len(self.edits), 1)
+        self.assertEqual(self.edits[0]["message_id"], 555)
+        self.assertEqual(self.rich_calls, [])
+
+    def test_delivery_waits_for_a_late_ceremony_record(self):
+        # The ceremony's signal thread writes its placeholder
+        # record a beat after the ceremony starts, and the
+        # provider answers faster than that. The delivery
+        # waits for the record (bounded by
+        # CEREMONY_RECORD_WAIT_SECS) and still lands on the
+        # placeholder edit instead of racing past it with a
+        # fresh rich send.
+        def ceremony(chat_id, message_id):
+            def write_late():
+                time.sleep(0.1)
+                with open(os.path.join(
+                        self.dir, "placeholders.json"),
+                        "w", encoding="utf-8") as f:
+                    json.dump({f"{OWNER}:10":
+                               {"placeholder_message_id": 555}}, f)
+
+            threading.Thread(target=write_late).start()
+
+        self._script_groq([("content", "جواب")])
+        update = _update(1, 10, "سلام")
+        self._append_inbox(update)
+        with mock.patch.object(
+                fast_lane, "CEREMONY_RECORD_WAIT_SECS", 2.0):
+            self.assertTrue(self._attempt(
+                _payload(update), ceremony=ceremony))
+        self.assertEqual(len(self.edits), 1)
+        self.assertEqual(self.edits[0]["message_id"], 555)
+        self.assertEqual(self.rich_calls, [])
+
+
+class TestPollerCeremony(unittest.TestCase):
+    """The poller side of the ceremony: the lane's callback
+    records the key (so the signal loop will not start a
+    second ceremony for a handed-back message) and starts
+    the normal signal — reaction, thinking draft, keeper,
+    watchdog — with the placeholder flow on."""
+
+    def test_lane_ceremony_records_and_signals(self):
+        signalled = set()
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(
+                    poller, "signal_async") as fake_signal:
+                poller._lane_ceremony(
+                    signalled, OWNER, 10, d, None)
+        self.assertEqual(signalled, {f"{OWNER}:10"})
+        fake_signal.assert_called_once_with(
+            OWNER, 10, d, None, with_placeholder=True)
 
 
 if __name__ == "__main__":

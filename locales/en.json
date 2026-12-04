@@ -42,7 +42,7 @@
   "cmd_today_desc": "Today's plan and tasks",
   "cmd_unlock_desc": "Unlock commands",
   "cmd_version_desc": "Current bridge version",
-  "cmd_fast_desc": "Groq fast lane (on/off)",
+  "cmd_fast_desc": "Fast lane (on/off)",
   "language_available": "Available languages: {languages}",
   "language_changed": "✅ Bot language changed to {name} ({code})",
   "language_current": "Current bot language: {name} ({code})",
@@ -83,7 +83,7 @@
     ]
   ],
   "version_text": "🤖 Current bridge version: {version}",
-  "fast_on": "⚡ Fast lane is ON — simple messages are answered instantly by Groq",
+  "fast_on": "⚡ Fast lane is ON — simple messages get an instant answer",
   "fast_off": "Fast lane is OFF — every message goes to khorkak as before",
   "fast_usage": "To change it: /fast (toggle) or /fast on and /fast off"
 }

@@ -23,7 +23,9 @@ It goes beyond text with photos, files, voice messages, rich formatted replies (
 | **Voice messages** | Send a voice note; Whisper transcribes it locally (private, free) and Muse replies. |
 | **Live thinking draft** | The moment your message is claimed you get a 👀 reaction and a live draft with rotating status lines; the answer streams into it and lands as one final rich message. |
 | **Rich replies** | Headings, real tables, lists, expandable quotes, spoilers and math via Telegram Rich Messages (Bot API 10.1), with a plain-HTML fallback. |
-| **Fast lane** | Plain chat turns skip the ceremony: one call to begin, one to reply — noticeably faster answers for small talk. |
+| **Fast lane (optional)** | With `/fast` on, the poller itself answers plain small talk at claim time through any OpenAI-compatible provider you configure (Groq by default) — you hand Muse one API key and Muse sets it up. Off by default; answers land as rich messages on the same thinking draft, in one unified voice, and anything non-trivial escalates to Muse. |
+| **Approvals mirror** | `/approvals` shows the Muse permission requests currently waiting on you, read-only, in Telegram. There is no approve/reject button — the decision always stays in the Muse app. |
+| **Chat access** | `/chats` shows your Muse chats as a button list; tap one and your messages route to that chat's agent, whose replies come back to Telegram. Renaming a chat from the list goes through the same preview/confirm gate. WhatsApp chats are listed view-only — the current tooling cannot deliver messages into provider chats. |
 | **Preview & confirm writes** | Anything persistent (reminders, notes, progress) is previewed first and runs only after your button tap. |
 | **Typing keeper** | The typing indicator stays alive until your reply lands. |
 | **Stuck watchdog** | If a reply stalls (e.g. an approval card waits in the Muse app), the bot tells you. |
@@ -45,6 +47,7 @@ Set up the Muse–Telegram bridge from this repo (https://github.com/SPARKY-CR/m
 4. Create a Muse hook from poller/hook-script.sh (poll every 5 seconds) using the worker instruction in docs/worker-prompt.md.
 5. Send me a test message on Telegram and confirm the bridge is live.
 6. If I want voice messages, install the local Whisper model as described in the README.
+7. If I want the fast lane, I will get an API key from an OpenAI-compatible provider (Groq's free tier works) and hand it to you through the secure connection flow — register it as a connection (for example `custom.groq`), set `fast_lane_api_base` and `fast_lane_connection` in the bridge settings to match it, and leave the lane off until I switch it on with /fast.
 
 Rules: only my chat id may be answered (ignore strangers); keep the typing keeper and stuck watchdog running; if any step fails, explain plainly what happened and what you need from me.
 ```
@@ -174,10 +177,12 @@ Read-only commands run immediately:
 | `/today`, `/schedule` | Today's plan, open tracked work, reminders due. |
 | `/study` | Study status and the next review step. |
 | `/goals`, `/goal <name>` | Active goals and tracked work. |
-| `/chats`, `/chat <name>` | Your Muse chats (summaries only, no bodies by default). |
+| `/chats` | Your Muse chats as a selectable button list — tap one to route your messages to that chat's agent; `/chats default` returns. WhatsApp chats are listed view-only. |
+| `/chat <name>` | A summary of one of your chats (no message bodies by default). |
 | `/search <query>` | Search memory and past conversations. |
 | `/tasks`, `/reminders` | Tracked work and scheduled reminders. |
 | `/privacy` | What bridge runtime data exists and what is never stored. |
+| `/approvals` | Muse permission requests waiting on you (read-only mirror; the decision stays in the Muse app). |
 
 Settings commands (typed text only):
 
@@ -195,6 +200,7 @@ Mechanical controls — handled by the poller itself, never blocked by locked mo
 | `/stopall` | Cancel everything in progress and queued. |
 | `/language [code]` | Show the bot's fixed-string language, or switch it (see *Language*). |
 | `/version` | Report the bridge version you are running. |
+| `/fast [on\|off]` | Show or switch the optional fast lane (bridge-side provider answers for plain small talk). |
 
 Write commands — always previewed first, executed only after your confirm tap:
 
@@ -211,7 +217,8 @@ Write commands — always previewed first, executed only after your confirm tap:
 
 - **Preview & confirm.** A write never runs from the message alone. The worker shows the exact change, stores a single-use confirmation, and only your tap on its button executes it — the tap is the unforgeable factor. At most three confirmations stay open; daily caps apply.
 - **Locked mode.** `/lock` is a write-pause, not a security control (see *Threat model*). While locked, the bridge refuses writes before the worker even wakes for them.
-- **Fast lane.** A lone plain chat message takes a shortcut: the scan marks it `fast_lane`, and the worker answers with two helper calls (`turn_begin`, then `reply`) instead of the full ceremony. Anything that needs a tool, a lookup, or a write escalates to the full path first. The result is a noticeably faster reply for small talk, with identical safety rules.
+- **Fast lane (bridge-side, optional).** With `/fast` on, the poller answers plain typed messages itself at claim time, before any wake, through the provider named by the `fast_lane_api_base` and `fast_lane_connection` settings — any OpenAI-compatible provider (the defaults are Groq's API and a `custom.groq` connection). A small model triages each message, a bigger model takes harder questions, and anything needing memory, files, tools or an action escalates to the worker unchanged. Both models share one style pack and one set of integrity rules, the claim ceremony (reaction, thinking draft, typing keeper) starts as usual, and the answer is delivered as a rich message finalizing that draft. The lane is off by default; enabling it takes one API key for your provider, handed to Muse, which registers the connection and writes the settings.
+- **Fast lane (slim wake).** A lone plain chat message takes a shortcut: the scan marks it `fast_lane`, and the worker answers with two helper calls (`turn_begin`, then `reply`) instead of the full ceremony. Anything that needs a tool, a lookup, or a write escalates to the full path first. The result is a noticeably faster reply for small talk, with identical safety rules.
 
 ## Threat model — read this before you install
 
@@ -242,6 +249,7 @@ bin/telegram.py            Bot API helper (send, rich, photo, download, edit, re
 poller/poller.py           Lightweight long-polling process
 poller/bridge_common.py    Shared helpers (classify, safe paths, redaction)
 poller/scan_inbox.py       Inbox scan: seen/pending markers, wake payload
+poller/fast_lane.py        Optional bridge-side fast lane (provider answers at claim time)
 poller/typing_keeper.py    Keeps "typing..." alive until a reply lands
 poller/stuck_watchdog.py   Hints in chat if a reply stalls
 poller/hook-script.sh      Muse hook: wakes the agent, supervises the poller

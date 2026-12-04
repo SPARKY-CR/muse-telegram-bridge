@@ -7,6 +7,8 @@ more users.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-04 (beta)
+
 ### Added
 - **Groq fast lane (bridge-side, opt-in).** A new poller
   module (`poller/fast_lane.py`) can answer plain typed owner
@@ -25,6 +27,96 @@ more users.
   `/fast on|off`) switches the lane; the flag lives in
   settings (default off) and both model ids are settings too,
   never hard-coded.
+- **Chat access: enter an app chat from Telegram.** `/chats`
+  is now a selectable, paginated button list of the owner's
+  Muse chats (name, type label, status, last activity; the
+  current chat is marked, the first row is the Telegram
+  default). Tapping a chat routes the owner's later free
+  messages — text, photo, file, voice, albums — to that
+  chat's agent, and its replies are delivered back to
+  Telegram as replies to the original messages. The
+  bridge-side state is metadata only, in the mirror's
+  flock + atomic-write pattern: `runtime/chat-routing.json`
+  (the current route), `runtime/chat-forwards.json` (the
+  forwards ledger — one open forward per destination chat,
+  further messages queue, a watcher expires a forward after
+  24 h and warns once at 30 min) and
+  `runtime/chat-rename-pending.json`, all exposed to the
+  worker through new `chat_route_*`, `chat_forward_*` and
+  `chat_rename_*` helper subcommands. A route changes ONLY
+  through a valid bound callback or a typed `/chats`
+  command — never from message text, a caption, a forward, a
+  transcript or a file — and slash/control commands always
+  act on the bridge itself, never on the destination chat.
+  While a route is active, neither fast lane is stamped or
+  entered (the scan skips the slim stamp; the Groq lane's
+  eligibility refuses), so a routed message always reaches
+  the full worker for forwarding. Chats can be renamed from
+  the list, but only through the bridge's existing
+  preview/confirm gate, with name validation (empty,
+  over-80-character and control-character names refused,
+  never truncated) and an audit record of old and new names
+  (`runtime/chat-renames.jsonl`). `/menu` and `/status` show
+  the current chat. Routing grants nothing: a forwarded
+  message is the owner's own text delivered to the agent of
+  a chat the owner already has — no approval path is added
+  or touched. WhatsApp chats are listed but stay view-only
+  (no entry button) until the return-path spike passes.
+
+
+### Changed
+- **The fast lane is provider-agnostic.** The lane no
+  longer assumes Groq: two new settings choose the provider
+  — `fast_lane_api_base` (default
+  `https://api.groq.com/openai/v1`) and
+  `fast_lane_connection` (default `custom.groq`). The chat
+  URL is built from the base, the credential surrogate is
+  taken from the named connection, and the surrogate's
+  allowed hosts are derived from the base URL's host, so any
+  OpenAI-compatible provider can serve the lane with one API
+  key and no code change. An unusable base or connection
+  fails the lane's calls like any other provider error —
+  the message falls back to the normal wake, never a silent
+  call to the default provider. With the defaults untouched,
+  behaviour is exactly as before.
+- **The fast lane speaks with one voice, on the worker's
+  surface (unification).** Lane answers used to arrive as
+  bare plain messages in a generic assistant voice — no
+  rich formatting, no thinking draft, and a tone that
+  drifted between the two models (one played the persona,
+  the other answered as a support bot that had never met
+  the owner). Now: a shared style pack and a shared set of
+  integrity rules are injected identically into both
+  models' prompts (warm, short, informal; the generic
+  clichés are banned by pattern and never quoted, so the
+  models cannot parrot them); identity questions, jokes
+  and meta-talk about the conversation always escalate to
+  the agent, as does anything that would contradict the
+  persona; the poller starts the claim ceremony (reaction,
+  thinking draft, typing keeper, watchdog) the moment the
+  lane engages, in parallel with the provider call; and
+  the answer is delivered as a rich message finalizing
+  that draft — or as an edit of the claim placeholder when
+  the draft failed — with the plain HTML send kept as the
+  fallback when the rich path fails. An escalation hands
+  the message back with its ceremony already running, so
+  the worker wakes into the same streaming draft the
+  normal signal path would have started, just earlier.
+
+### Fixed (round-10 follow-ups)
+- **A tailed `USE_BIG` behind a preamble routes up.** The
+  last leaking shape from round 10: `Sure! [[USE_BIG:
+  complex]]` — the full-token regex wants the closing
+  brackets right after the word, and the reduced letters
+  do not start with `usebig` once a preamble stands in
+  front. A bracket-anchored `use[\W_]*big` match anywhere
+  in the (NFKC-normalised) reply now catches it.
+- **The lookalike fold knows Cyrillic т and в.** The
+  round-9 fold map missed the two commonest Cyrillic
+  lookalikes of t and b, so `[[ESCALAТE]]` with a Cyrillic
+  Т reduced to `escalaтe` and leaked. т→t and в→b are
+  folded now, and the prefix cap is pinned by boundary
+  tests at exactly 40 and 41 reduced letters.
 
 ### Fixed (round-8 review)
 - **Mangled control tokens are still decisions (R8-2).**

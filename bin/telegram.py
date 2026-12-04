@@ -3935,6 +3935,43 @@ def mirror_resolve(approval_id, status, time_text=None,
 SETTINGS_MODES = {"short", "deep", "study", "code"}
 
 
+def chat_rename_record(target_chat_id, old_name, new_name,
+                       runtime_dir=None, now=None):
+    """Append one chat-rename audit record to
+    runtime/chat-renames.jsonl and return it.
+
+    The rename itself is executed by the agent layer
+    (chat.rename) through the bridge's confirm gate; this is
+    the bridge-side audit the chat-access design asks for, so
+    a rename can later be reviewed and undone by hand: old and
+    new names are recorded together, next to the target. The
+    log is append-only and flock-guarded, like every runtime
+    record here; names are sanitized single lines. Raises
+    ValueError for a target id that does not validate."""
+    cleaned = bridge_common._validate_route_target_id(
+        target_chat_id)
+    if cleaned is None:
+        raise ValueError(
+            "chat_rename_record refused: bad target_chat_id")
+    runtime = runtime_dir or _bridge_runtime_dir()
+    os.makedirs(runtime, exist_ok=True)
+    record = {
+        "at": time.time() if now is None else float(now),
+        "target_chat_id": cleaned,
+        "old_name": bridge_common.sanitize_mirror_field(
+            old_name, bridge_common.ROUTE_NAME_LIMIT),
+        "new_name": bridge_common.sanitize_mirror_field(
+            new_name, bridge_common.ROUTE_NAME_LIMIT),
+    }
+    path = os.path.join(runtime, "chat-renames.jsonl")
+    with open(path, "a", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return record
+
+
 def settings_get(runtime_dir=None):
     """Runtime settings with safe defaults (mode short,
     locked false, language = the install-time config choice or
@@ -4673,6 +4710,101 @@ def main(argv=None):
              "(default 300)")
     p_mirror_sweep.add_argument("--runtime-dir", default=None)
 
+    # Chat access (telegram-chats-access design): the worker
+    # reads and writes the bridge-side routing state, the
+    # open-forwards ledger and the pending rename through
+    # these subcommands — the same claim/state pattern as the
+    # mirror commands above, metadata only throughout.
+    p_route_get = sub.add_parser(
+        "chat_route_get",
+        help="Show the active chat route (chat-access)")
+    p_route_get.add_argument("--runtime-dir", default=None)
+    p_route_set = sub.add_parser(
+        "chat_route_set",
+        help="Set the active chat route (worker flow only: "
+             "a bound callback consume or a typed /chats)")
+    p_route_set.add_argument("--target-id", required=True)
+    p_route_set.add_argument("--target-name", default=None)
+    p_route_set.add_argument("--provider", default=None)
+    p_route_set.add_argument("--list-key", default=None)
+    p_route_set.add_argument("--runtime-dir", default=None)
+    p_route_clear = sub.add_parser(
+        "chat_route_clear", help="Clear the active chat route")
+    p_route_clear.add_argument("--runtime-dir", default=None)
+    p_fwd_open = sub.add_parser(
+        "chat_forward_open",
+        help="Open a forward to an app chat (one open per "
+             "chat; a second open returns the existing one)")
+    p_fwd_open.add_argument("--target-id", required=True)
+    p_fwd_open.add_argument("--target-name", default=None)
+    p_fwd_open.add_argument("--owner-key", required=True)
+    p_fwd_open.add_argument("--provider", default=None)
+    p_fwd_open.add_argument("--submission-id", default=None)
+    p_fwd_open.add_argument("--runtime-dir", default=None)
+    p_fwd_enqueue = sub.add_parser(
+        "chat_forward_enqueue",
+        help="Queue a message behind the open forward to "
+             "the same chat")
+    p_fwd_enqueue.add_argument("--target-id", required=True)
+    p_fwd_enqueue.add_argument("--target-name", default=None)
+    p_fwd_enqueue.add_argument("--owner-key", required=True)
+    p_fwd_enqueue.add_argument("--provider", default=None)
+    p_fwd_enqueue.add_argument("--runtime-dir", default=None)
+    p_fwd_mark = sub.add_parser(
+        "chat_forward_mark_sent",
+        help="Promote a queued forward to open once sent")
+    p_fwd_mark.add_argument("forward_id")
+    p_fwd_mark.add_argument("--submission-id", default=None)
+    p_fwd_mark.add_argument("--runtime-dir", default=None)
+    p_fwd_close = sub.add_parser(
+        "chat_forward_close", help="Close a forward")
+    p_fwd_close.add_argument("forward_id")
+    p_fwd_close.add_argument(
+        "--status", required=True,
+        choices=["delivered", "expired", "cancelled", "failed"])
+    p_fwd_close.add_argument("--runtime-dir", default=None)
+    p_fwd_list = sub.add_parser(
+        "chat_forward_list",
+        help="List open and queued forwards")
+    p_fwd_list.add_argument("--runtime-dir", default=None)
+    p_fwd_expire = sub.add_parser(
+        "chat_forward_expire",
+        help="Expire forwards past the hard age cap")
+    p_fwd_expire.add_argument(
+        "--max-age-secs", type=float, default=None)
+    p_fwd_expire.add_argument("--runtime-dir", default=None)
+    p_fwd_warned = sub.add_parser(
+        "chat_forward_note_warned",
+        help="Mark an open forward as warned (still waiting)")
+    p_fwd_warned.add_argument("forward_id")
+    p_fwd_warned.add_argument("--runtime-dir", default=None)
+    p_rn_set = sub.add_parser(
+        "chat_rename_pending_set",
+        help="Record that a rename name is being awaited")
+    p_rn_set.add_argument("--target-id", required=True)
+    p_rn_set.add_argument("--old-name", default=None)
+    p_rn_set.add_argument("--runtime-dir", default=None)
+    p_rn_get = sub.add_parser(
+        "chat_rename_pending_get",
+        help="Show the pending rename, if any")
+    p_rn_get.add_argument("--runtime-dir", default=None)
+    p_rn_clear = sub.add_parser(
+        "chat_rename_pending_clear",
+        help="Forget the pending rename")
+    p_rn_clear.add_argument("--runtime-dir", default=None)
+    p_name_validate = sub.add_parser(
+        "chat_name_validate",
+        help="Validate a proposed chat name (rename rules)")
+    p_name_validate.add_argument("--name", required=True)
+    p_name_validate.add_argument("--runtime-dir", default=None)
+    p_rn_record = sub.add_parser(
+        "chat_rename_record",
+        help="Append a chat-rename audit record")
+    p_rn_record.add_argument("--target-id", required=True)
+    p_rn_record.add_argument("--old-name", default=None)
+    p_rn_record.add_argument("--new-name", default=None)
+    p_rn_record.add_argument("--runtime-dir", default=None)
+
     p_approvals_format = sub.add_parser(
         "approvals_format",
         help="Print a mirror message text from the locales "
@@ -4979,6 +5111,88 @@ def main(argv=None):
             result = {"ok": True, "result": {
                 "swept": bridge_common.mirror_sweep_orphans(
                     runtime, max_age_secs=args.max_age_secs)}}
+        elif args.command == "chat_route_get":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "route": bridge_common.route_get(runtime)}}
+        elif args.command == "chat_route_set":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "route": bridge_common.route_set(
+                    runtime, args.target_id, args.target_name,
+                    provider=args.provider,
+                    list_key=args.list_key)}}
+        elif args.command == "chat_route_clear":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "cleared": bridge_common.route_clear(runtime)}}
+        elif args.command == "chat_forward_open":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            forward, created = bridge_common.forward_open(
+                runtime, args.target_id, args.target_name,
+                args.owner_key, provider=args.provider,
+                submission_id=args.submission_id)
+            result = {"ok": True, "result": {
+                "forward": forward, "created": created}}
+        elif args.command == "chat_forward_enqueue":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "forward": bridge_common.forward_enqueue(
+                    runtime, args.target_id, args.target_name,
+                    args.owner_key, provider=args.provider)}}
+        elif args.command == "chat_forward_mark_sent":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "forward": bridge_common.forward_mark_sent(
+                    runtime, args.forward_id,
+                    args.submission_id)}}
+        elif args.command == "chat_forward_close":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "forward": bridge_common.forward_close(
+                    runtime, args.forward_id, args.status)}}
+        elif args.command == "chat_forward_list":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True,
+                      "result": bridge_common.forward_list(
+                          runtime)}
+        elif args.command == "chat_forward_expire":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "expired": bridge_common.forward_expire_stale(
+                    runtime, max_age_secs=args.max_age_secs)}}
+        elif args.command == "chat_forward_note_warned":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "forward": bridge_common.forward_note_warned(
+                    runtime, args.forward_id)}}
+        elif args.command == "chat_rename_pending_set":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "pending": bridge_common.rename_pending_set(
+                    runtime, args.target_id, args.old_name)}}
+        elif args.command == "chat_rename_pending_get":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "pending": bridge_common.rename_pending_get(
+                    runtime)}}
+        elif args.command == "chat_rename_pending_clear":
+            runtime = args.runtime_dir or _bridge_runtime_dir()
+            result = {"ok": True, "result": {
+                "cleared": bridge_common.rename_pending_clear(
+                    runtime)}}
+        elif args.command == "chat_name_validate":
+            name, error = bridge_common.validate_chat_name(
+                args.name)
+            if error is None:
+                outcome = {"ok": True, "name": name}
+            else:
+                outcome = {"ok": False, "error": error}
+            result = {"ok": True, "result": outcome}
+        elif args.command == "chat_rename_record":
+            result = {"ok": True, "result": chat_rename_record(
+                args.target_id, args.old_name, args.new_name,
+                runtime_dir=args.runtime_dir)}
         elif args.command == "approvals_format":
             runtime = args.runtime_dir or _bridge_runtime_dir()
             if args.status:

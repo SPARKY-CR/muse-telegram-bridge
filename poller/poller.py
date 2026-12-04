@@ -1441,6 +1441,29 @@ def signal_async(chat_id, message_id, runtime_dir, log_path,
     thread.start()
 
 
+def _lane_ceremony(signalled, chat_id, message_id, runtime_dir,
+                   log_path):
+    """Start the claim-time ceremony for a message the fast
+    lane has engaged (the unification batch): the very signal
+    the normal path starts — reaction, thinking draft,
+    typing keeper, watchdog — begun while the provider is
+    still thinking, so a lane answer lands on the same
+    surface as the worker's answers instead of arriving as a
+    bare message with no ceremony at all. The key is
+    recorded in `signalled` BEFORE the signal starts, so the
+    signal loop below never starts a second ceremony for the
+    same message when the lane hands it back (an escalation
+    or a provider error): the wake itself is untouched — the
+    message sits in the inbox unhandled and the scan wakes
+    the worker exactly as today, into a draft that is
+    already streaming. Starting the keeper and the watchdog
+    early is safe by their own design: both are singletons
+    per key and both stop the moment the key is handled."""
+    signalled.add(f"{chat_id}:{message_id}")
+    signal_async(chat_id, message_id, runtime_dir, log_path,
+                 with_placeholder=True)
+
+
 def _valid_update_ids(updates):
     return [u.get("update_id") for u in updates
             if isinstance(u, dict)
@@ -1911,31 +1934,45 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                         daemon=True).start()
             seen_id = read_seen(seen_path)
             seen_recent = read_seen_recent_ids(seen_path)
-            # Groq fast lane (pre-wake): with the lane on, a
+            # Fast lane (pre-wake): with the lane on, a
             # plain typed owner message may be answered by the
             # bridge itself here — after the mechanical
-            # controls, before any signalling — so an answered
-            # message never starts a keeper, a watchdog, or a
-            # wake, and can never be answered twice (the lane
-            # marks it handled, the same claim/scan mechanism
-            # the control commands use). Anything the lane does
-            # not answer falls through to the normal signal/wake
-            # path below, untouched. With the lane off this pass
-            # is skipped entirely. Replayed updates (already
-            # processed before a crash) are skipped with the
-            # same rule the signal loop uses.
+            # controls, before any signalling — and can never
+            # be answered twice (the lane marks it handled,
+            # the same claim/scan mechanism the control
+            # commands use). A message the lane actually
+            # engages starts its claim ceremony (receipt,
+            # thinking draft, keeper, watchdog) through the
+            # ceremony callback, in parallel with the provider
+            # call, so its answer lands on the worker's
+            # surface; a message the lane hands back keeps
+            # that ceremony and falls through to the normal
+            # wake below, with the signal loop skipping a
+            # second signal for it. With the lane off this
+            # pass is skipped entirely. Replayed updates
+            # (already processed before a crash) are skipped
+            # with the same rule the signal loop uses.
             fast_answered = set()
+            lane_signalled = set()
             fl_settings = fast_lane.load_settings(
                 runtime_dir, config_path)
             if fl_settings["enabled"]:
                 # One time budget for the whole batch (round-7
                 # B4): the lane refreshes the progress deadline
-                # before every Groq call, and once the budget
+                # before every provider call, and once the budget
                 # is spent the rest of the batch skips the lane
-                # entirely, so a stalled Groq can never stall
+                # entirely, so a stalled provider can never stall
                 # the poll loop batch after batch.
                 fl_deadline = time.time() \
                     + fast_lane.BATCH_BUDGET_SECS
+
+                def _ceremony(ceremony_chat_id,
+                              ceremony_message_id):
+                    _lane_ceremony(
+                        lane_signalled, ceremony_chat_id,
+                        ceremony_message_id, runtime_dir,
+                        log_path)
+
                 for upd, payload in owner_payloads:
                     uid = upd.get("update_id", 0)
                     if uid in seen_recent:
@@ -1956,7 +1993,8 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                                 progress=lambda secs:
                                     _set_progress_deadline(
                                         heartbeat, secs),
-                                budget_deadline=fl_deadline):
+                                budget_deadline=fl_deadline,
+                                ceremony=_ceremony):
                             fast_answered.add(key)
                     except Exception as exc:  # noqa: BLE001
                         # The lane must never block the wake
@@ -1981,6 +2019,17 @@ def _run_loop(args, config_path, state_path, inbox_path, log_path,
                 if _payload_key(payload) in fast_answered:
                     # Answered by the fast lane at claim time:
                     # no receipt, keeper, watchdog, or wake.
+                    continue
+                if _payload_key(payload) in lane_signalled:
+                    # The lane engaged this message and handed
+                    # it back (escalation or provider error):
+                    # its claim ceremony — receipt, thinking
+                    # draft, keeper, watchdog — is already
+                    # running, started at claim time. Signalling
+                    # again would double-start the draft
+                    # animator for the same draft; the wake
+                    # itself proceeds through the inbox as
+                    # usual.
                     continue
                 target = signal_target(payload, chat_id)
                 if target is not None:

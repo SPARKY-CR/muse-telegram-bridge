@@ -1119,8 +1119,22 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
     # takes the full path. The fast-lane reply sends a NEW
     # message and finalizes the draft, so an entry carrying a
     # fallback placeholder_message_id would leave that
-    # placeholder orphaned next to the reply.
-    if new_messages and not dropped \
+    # placeholder orphaned next to the reply. A wake is also
+    # never stamped while a chat route is active (the
+    # chat-access feature): a routed message belongs to the
+    # destination chat and must reach the full worker, which
+    # forwards it with tools — the slim sequence would answer
+    # it here, in the wrong conversation. The same holds while
+    # a chat rename is pending: the owner's next typed message
+    # is the new name, and the slim sequence would answer it
+    # as small talk instead of letting the full worker apply
+    # the rename.
+    _route_active = bridge_common.route_get(_runtime_dir) \
+        is not None
+    _rename_pending = bridge_common.rename_pending_get(
+        _runtime_dir) is not None
+    if new_messages and not dropped and not _route_active \
+            and not _rename_pending \
             and len(new_messages) <= FAST_LANE_MAX_ENTRIES \
             and sum(len(entry.get("text") or "")
                     for entry in new_messages) \

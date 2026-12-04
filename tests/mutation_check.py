@@ -404,8 +404,8 @@ MUTATIONS = [
      "test_no_fast_lane_when_one_of_two_is_a_command"),
     ("SLIM2: a dropped notice bars the fast lane",
      "poller/scan_inbox.py",
-     "    if new_messages and not dropped \\",
-     "    if new_messages \\",
+     "    if new_messages and not dropped and not _route_active \\",
+     "    if new_messages and not _route_active \\",
      "test_scan.TestSettingsAndFastLane."
      "test_no_fast_lane_when_a_drop_rides_along"),
     ("SLIM3: the slim prompt keeps the token rule",
@@ -1461,12 +1461,8 @@ MUTATIONS = [
      "test_parsed_command_field_alone_bars_entry"),
     ("FL: a stopped key bars the fast lane",
      "poller/fast_lane.py",
-     "    if bridge_common.is_key_stopped(runtime_dir, key):\n"
-     "        return False\n"
-     "    return True",
-     "    if False:  # stop check removed\n"
-     "        return False\n"
-     "    return True",
+     "    if bridge_common.is_key_stopped(runtime_dir, key):",
+     "    if False:  # stop check removed",
      "test_fast_lane.TestEligibility."
      "test_stopped_key_never_enters"),
     ("FL: the escalate token is a decision, not an answer",
@@ -1517,12 +1513,18 @@ MUTATIONS = [
     # case), the equality branch was removed, and this
     # entry's mutation pins the branch that now covers
     # both the bare and the tailed shapes.
+    # Re-aimed in the unification batch: the bracketed
+    # shapes this entry used to pin ([[USE BIG: complex]])
+    # are now caught earlier by the bracket-anchored rule
+    # (which has its own mutation below), so the prefix
+    # branch's distinct behaviour is the BRACKETLESS tailed
+    # shape — only the prefix rule routes it up.
     ("FL: a use-big with a trailing reason still routes up",
      "poller/fast_lane.py",
      '    if (letters.startswith("usebig")',
      "    if (False and letters.startswith(\"usebig\")",
      "test_fast_lane.TestAttemptDecisions."
-     "test_use_big_with_reason_suffix_uses_big"),
+     "test_use_big_word_then_reason_uses_big"),
     ("FL: a homoglyph token still escalates after folding",
      "poller/fast_lane.py",
      "    text = text.casefold().translate(_LOOKALIKE_TO_LATIN)",
@@ -1559,7 +1561,7 @@ MUTATIONS = [
      "        if False:  # budget check before the big call removed",
      "test_fast_lane.TestProgressAndBudget."
      "test_budget_running_out_mid_attempt_skips_the_big_call"),
-    ("FL: progress is refreshed before a Groq call",
+    ("FL: progress is refreshed before a provider call",
      "poller/fast_lane.py",
      "            progress(PROGRESS_WINDOW_SECS)",
      "            pass  # progress(PROGRESS_WINDOW_SECS)",
@@ -1619,7 +1621,7 @@ MUTATIONS = [
     # absorbs the mutated error branch on the direct failure
     # tests, so this entry targets the 429 test, whose
     # cooldown assertions still distinguish it.
-    ("FL: a Groq error falls back, never sends",
+    ("FL: a provider error falls back, never sends",
      "poller/fast_lane.py",
      '    if outcome == "error":',
      '    if outcome == "error_never":',
@@ -1645,20 +1647,73 @@ MUTATIONS = [
      "test_answered_message_is_never_woken"),
     ("FL: the small model id comes from settings",
      "poller/fast_lane.py",
-     "    outcome, text, status = groq_chat(\n"
+     "    outcome, text, status = provider_chat(\n"
      "        _small_system_prompt(settings[\"persona\"]), context,\n"
-     "        user_text, settings[\"model_small\"])",
-     "    outcome, text, status = groq_chat(\n"
+     "        user_text, settings[\"model_small\"],\n"
+     "        api_base=settings[\"api_base\"],\n"
+     "        connection=settings[\"connection\"])",
+     "    outcome, text, status = provider_chat(\n"
      "        _small_system_prompt(settings[\"persona\"]), context,\n"
-     "        user_text, DEFAULT_MODEL_SMALL)",
+     "        user_text, DEFAULT_MODEL_SMALL,\n"
+     "        api_base=settings[\"api_base\"],\n"
+     "        connection=settings[\"connection\"])",
      "test_fast_lane.TestAttemptDecisions."
      "test_models_in_requests_come_from_settings"),
-    ("FL: the Groq request carries the curl user-agent",
+    ("FL: the provider request carries the curl user-agent",
      "poller/fast_lane.py",
      '    request.add_header("User-Agent", USER_AGENT)',
      '    pass  # request.add_header("User-Agent", USER_AGENT)',
      "test_fast_lane.TestAttemptDecisions."
      "test_request_carries_curl_user_agent"),
+    ("FL: the api base comes from settings",
+     "poller/fast_lane.py",
+     '        "api_base": _api_base_setting(\n'
+     '            merged.get("fast_lane_api_base")),',
+     '        "api_base": _api_base_setting(None),'
+     '  # api base setting ignored',
+     "test_fast_lane.TestSettings."
+     "test_provider_comes_from_settings"),
+    ("FL: the connection comes from settings",
+     "poller/fast_lane.py",
+     '        "connection": _connection_setting(\n'
+     '            merged.get("fast_lane_connection")),',
+     '        "connection": _connection_setting(None),'
+     '  # connection setting ignored',
+     "test_fast_lane.TestSettings."
+     "test_provider_comes_from_settings"),
+    ("FL: the request URL is built from the api base",
+     "poller/fast_lane.py",
+     '    return (api_base.rstrip("/") + "/chat/completions",',
+     '    return (DEFAULT_API_BASE.rstrip("/") + '
+     '"/chat/completions",  # base ignored',
+     "test_fast_lane.TestCustomProvider."
+     "test_call_goes_to_the_custom_provider"),
+    ("FL: the allowed hosts follow the api base",
+     "poller/fast_lane.py",
+     "            [parts.hostname])",
+     '            ["api.groq.com"])  # hosts hard-coded',
+     "test_fast_lane.TestCustomProvider."
+     "test_call_goes_to_the_custom_provider"),
+    ("FL: the surrogate uses the configured connection",
+     "poller/fast_lane.py",
+     "        add_surrogate_to_request(\n"
+     "            request, connection, allowed_hosts=hosts)",
+     "        add_surrogate_to_request(\n"
+     "            request, DEFAULT_CONNECTION, "
+     "allowed_hosts=hosts)",
+     "test_fast_lane.TestCustomProvider."
+     "test_call_goes_to_the_custom_provider"),
+    # The settings layer already nulls a whitespace-bearing
+    # base, so the endpoint's scheme/host gate is pinned
+    # end-to-end with a plausible string in a wrong scheme —
+    # the one shape that reaches the gate untouched.
+    ("FL: an unusable api base fails the call",
+     "poller/fast_lane.py",
+     '    if parts.scheme not in ("http", "https") '
+     'or not parts.hostname:',
+     "    if False:  # base validity check removed",
+     "test_fast_lane.TestCustomProvider."
+     "test_wrong_scheme_api_base_falls_back_without_a_call"),
     ("FL: /fast with no argument toggles the lane",
      "poller/poller.py",
      "        new = not current",
@@ -1680,6 +1735,93 @@ MUTATIONS = [
      '    if False:  # fast_lane preservation removed',
      "test_fast_lane.TestFastCommand."
      "test_state_survives_a_settings_rewrite"),
+    ("FL: lane answers go out rich first",
+     "poller/fast_lane.py",
+     "        return telegram.send_rich(\n"
+     "            chat_id, text, reply_to=message_id, rtl=rtl,\n"
+     "            draft_id=message_id)",
+     "        return telegram.send_text(\n"
+     "            chat_id, text, reply_to=message_id,\n"
+     "            parse_mode=\"HTML\")  # rich send removed",
+     "test_fast_lane.TestRichDelivery."
+     "test_answer_is_sent_rich_and_finalizes_the_draft"),
+    ("FL: a claim placeholder is edited, not duplicated",
+     "poller/fast_lane.py",
+     "    if isinstance(ph_id, int) and not isinstance(ph_id, bool):",
+     "    if False:  # placeholder edit removed",
+     "test_fast_lane.TestRichDelivery."
+     "test_placeholder_message_is_edited_in_place"),
+    ("FL: the delivery waits for the ceremony record",
+     "poller/fast_lane.py",
+     "        record = _await_placeholder_record(runtime_dir, key)",
+     "        record = None  # record wait removed",
+     "test_fast_lane.TestCeremony."
+     "test_delivery_waits_for_a_late_ceremony_record"),
+    ("FL: a stopped rich result suppresses the answer",
+     "poller/fast_lane.py",
+     "    if isinstance(result, dict):\n"
+     "        inner = result.get(\"result\")\n"
+     "        return isinstance(inner, dict) \\\n"
+     "            and bool(inner.get(\"stopped\"))",
+     "    if isinstance(result, dict):\n"
+     "        return False  # dict stop result ignored",
+     "test_fast_lane.TestRichDelivery."
+     "test_stopped_rich_result_suppresses_the_answer"),
+    ("FL: the ceremony fires when the lane engages",
+     "poller/fast_lane.py",
+     "            ceremony(payload.get(\"chat_id\") or chat_id,\n"
+     "                     payload.get(\"message_id\"))",
+     "            None  # ceremony call removed",
+     "test_fast_lane.TestCeremony."
+     "test_ceremony_fires_once_before_the_provider_call"),
+    ("FL: a bracketed use-big behind a preamble routes up",
+     "poller/fast_lane.py",
+     '    r"\\[\\[?\\s*USE[\\W_]*BIG", re.IGNORECASE)',
+     '    r"\\[\\[?\\s*USE_NEVER_BIG", re.IGNORECASE)'
+     "  # bracketed token never matches",
+     "test_fast_lane.TestDecisionTails."
+     "test_use_big_bracketed_after_a_preamble_uses_big"),
+    ("FL: the fold map knows Cyrillic te and ve",
+     "poller/fast_lane.py",
+     '    "о": "o", "р": "p", "ѕ": "s", "т": "t", "х": "x",\n'
+     '    "у": "y", "в": "b",',
+     '    "о": "o", "р": "p", "ѕ": "s", "х": "x",\n'
+     '    "у": "y",',
+     "test_fast_lane.TestDecisionTails."
+     "test_cyrillic_te_token_escalates"),
+    ("FL: the use-big prefix cap is inclusive at 40",
+     "poller/fast_lane.py",
+     "    if (letters.startswith(\"usebig\")\n"
+     "            and len(letters) <= _USE_BIG_PREFIX_MAX_LETTERS):",
+     "    if (letters.startswith(\"usebig\")\n"
+     "            and len(letters) < _USE_BIG_PREFIX_MAX_LETTERS):",
+     "test_fast_lane.TestDecisionBoundaries."
+     "test_use_big_prefix_at_exactly_40_letters_routes_up"),
+    ("FL: the use-big prefix cap is 40 letters",
+     "poller/fast_lane.py",
+     "_USE_BIG_PREFIX_MAX_LETTERS = 40",
+     "_USE_BIG_PREFIX_MAX_LETTERS = 400",
+     "test_fast_lane.TestDecisionBoundaries."
+     "test_use_big_prefix_at_41_letters_stays_an_answer"),
+    ("FL: the style pack reaches the small model",
+     "poller/fast_lane.py",
+     "def _small_system_prompt(persona):\n"
+     "    return persona + STYLE_PACK + _INTEGRITY_RULES \\\n"
+     "        + _SMALL_SUFFIX",
+     "def _small_system_prompt(persona):\n"
+     "    return persona + _SMALL_SUFFIX  # style pack removed",
+     "test_fast_lane.TestStylePack."
+     "test_style_pack_injected_identically_into_both"),
+    ("FL: the integrity rules reach the big model",
+     "poller/fast_lane.py",
+     "def _big_system_prompt(persona):\n"
+     "    return persona + STYLE_PACK + _INTEGRITY_RULES \\\n"
+     "        + _BIG_SUFFIX",
+     "def _big_system_prompt(persona):\n"
+     "    return persona + STYLE_PACK \\\n"
+     "        + _BIG_SUFFIX  # integrity rules removed",
+     "test_fast_lane.TestStylePack."
+     "test_integrity_rules_injected_into_both"),
     ("round-6 S1: the reply fallback keeps the rich send's flags",
      "bin/telegram.py",
      "            send_text(chat_id, plain or \"(empty reply)\",\n"
@@ -1749,6 +1891,95 @@ MUTATIONS = [
      "                results = [_direct]",
      "test_keeper_watchdog.TestStuckWatchdog."
      "test_hint_goes_through_send_text"),
+    # Chat access: the routing state is the feature's trust
+    # boundary — a route that moves on unvalidated input, a
+    # lane that answers a routed message, or a second open
+    # forward are the three ways this feature could go wrong,
+    # and each has a mutation.
+    ("CA: the scan never stamps the slim lane while routed",
+     "poller/scan_inbox.py",
+     "    if new_messages and not dropped and not _route_active \\",
+     "    if new_messages and not dropped \\",
+     "test_chat_access.TestScanRouteSuppression."
+     "test_route_active_suppresses_stamp"),
+    ("CA: the Groq lane never answers while routed",
+     "poller/fast_lane.py",
+     "    if bridge_common.route_get(runtime_dir) is not None:",
+     "    if False:  # route check removed",
+     "test_chat_access.TestGroqLaneRouteSuppression."
+     "test_ineligible_while_routed"),
+    # B1 (round 11): a pending rename is the same trust
+    # boundary as an active route — the lane and the slim
+    # stamp must both stand down while the owner is being
+    # asked for a new name, or the name reply is swallowed
+    # as small talk. One entry per fixed place.
+    ("CA/B1: the Groq lane never answers while a rename "
+     "is pending",
+     "poller/fast_lane.py",
+     "    if bridge_common.rename_pending_get(runtime_dir) \\\n"
+     "            is not None:",
+     "    if False:  # rename check removed",
+     "test_chat_access.TestGroqLaneRouteSuppression."
+     "test_ineligible_while_rename_pending"),
+    ("CA/B1: the scan never stamps the slim lane while a "
+     "rename is pending",
+     "poller/scan_inbox.py",
+     "    _rename_pending = bridge_common.rename_pending_get(\n"
+     "        _runtime_dir) is not None",
+     "    _rename_pending = False  # rename check removed",
+     "test_chat_access.TestScanRouteSuppression."
+     "test_rename_pending_suppresses_stamp"),
+    ("CA: one open forward per destination chat",
+     "poller/bridge_common.py",
+     "            if rec.get(\"target_chat_id\") == cleaned \\\n"
+     "                    and rec.get(\"status\") == \"open\":\n"
+     "                existing = dict(rec)\n"
+     "                existing[\"forward_id\"] = forward_id\n"
+     "                return existing, False",
+     "            if rec.get(\"target_chat_id\") == cleaned \\\n"
+     "                    and rec.get(\"status\") == \"open\":\n"
+     "                existing = dict(rec)\n"
+     "                existing[\"forward_id\"] = forward_id\n"
+     "                pass  # one-open rule removed",
+     "test_chat_access.TestForwards."
+     "test_second_open_for_same_target_refused"),
+    ("CA: mark_sent enforces the one-open rule too",
+     "poller/bridge_common.py",
+     "        for other_id, other in items.items():\n"
+     "            if other_id != forward_id \\\n"
+     "                    and other.get(\"target_chat_id\") \\\n"
+     "                    == rec.get(\"target_chat_id\") \\\n"
+     "                    and other.get(\"status\") == \"open\":\n"
+     "                return None",
+     "        for other_id, other in items.items():\n"
+     "            if False:  # one-open check removed\n"
+     "                return None",
+     "test_chat_access.TestForwards."
+     "test_enqueue_promote_close_flow"),
+    ("CA: route_set validates the target id",
+     "poller/bridge_common.py",
+     "    cleaned = _validate_route_target_id(target_chat_id)\n"
+     "    if cleaned is None:\n"
+     "        raise ValueError(\"route_set refused: bad target_chat_id\")",
+     "    cleaned = target_chat_id\n"
+     "    if cleaned is None:\n"
+     "        raise ValueError(\"route_set refused: bad target_chat_id\")",
+     "test_chat_access.TestRouteState."
+     "test_set_rejects_bad_target_ids"),
+    ("CA: rename validation caps the name length",
+     "poller/bridge_common.py",
+     "    if len(name) > CHAT_NAME_MAX_CHARS:\n"
+     "        return None, \"too_long\"",
+     "    if len(name) > 10000:  # cap removed\n"
+     "        return None, \"too_long\"",
+     "test_chat_access.TestValidateChatName.test_length_cap"),
+    ("CA: stale forwards expire at the hard cap",
+     "poller/bridge_common.py",
+     "            if started is None or current - started <= max_age:\n"
+     "                continue",
+     "            if True:  # age check removed\n"
+     "                continue",
+     "test_chat_access.TestForwards.test_expire_stale"),
 ]
 
 

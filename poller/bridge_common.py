@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 import unicodedata
 
@@ -137,7 +138,7 @@ SETTINGS_COMMANDS = {"lock", "mode", "unlock"}
 # in progress, /stopall cancels everything in progress and
 # queued, /language shows or changes the bot's fixed-string
 # language, /version reports the bridge version, and /fast
-# shows or switches the Groq fast lane. They act mechanically
+# shows or switches the fast lane. They act mechanically
 # at the poller/helper level (a stop marker the delivery path
 # honours; a settings write; a fixed reply), so they are
 # classified here and are never blocked by locked
@@ -902,6 +903,606 @@ def mirror_sweep_orphans(runtime_dir, max_age_secs=None,
         return swept
 
 
+# --- Chat access: routing state, forwards ledger, rename -------
+# The chat-access feature (telegram-chats-access design) lets
+# the owner pick one of their Muse app chats from Telegram
+# and have later free messages forwarded to that chat's agent,
+# with the reply delivered back to Telegram. All of its
+# bridge-side state is metadata only — never message text,
+# never chat content:
+#
+# - runtime/chat-routing.json: the current route (one target),
+#   written ONLY by a valid bound callback consume or a typed
+#   /chats command in the worker flow — message text, captions
+#   and file contents can never move it (the bridge trust
+#   boundary), because no code path from a payload reaches
+#   route_set.
+# - runtime/chat-forwards.json: the ledger of forwards to app
+#   chats. One OPEN forward per destination chat at a time
+#   (a second message queues), so a returning handoff matches
+#   its forward unambiguously and conversation order survives.
+# - runtime/chat-rename-pending.json: the one pending rename
+#   input the worker is waiting for (the owner tapped the
+#   rename button; their next free typed message is the new
+#   name, as data for that operation only).
+#
+# Every read-modify-write runs under its own flock (the
+# stop-marker pattern), and writes are atomic renames, exactly
+# like the approvals mirror above.
+CHAT_ROUTING_FILE = "chat-routing.json"
+CHAT_ROUTING_LOCK_FILE = "chat-routing.lock"
+CHAT_FORWARDS_FILE = "chat-forwards.json"
+CHAT_FORWARDS_LOCK_FILE = "chat-forwards.lock"
+CHAT_RENAME_PENDING_FILE = "chat-rename-pending.json"
+CHAT_RENAME_PENDING_LOCK_FILE = "chat-rename-pending.lock"
+ROUTE_TARGET_ID_MAX = 200  # app chat ids are opaque strings
+# (UUID-shaped today); the cap only refuses nonsense.
+ROUTE_NAME_LIMIT = 120     # display-name snapshot cap
+ROUTE_PROVIDER_LIMIT = 40
+FORWARD_CLOSED_RETENTION_SECS = 7 * 24 * 3600  # closed
+# forwards are pruned a week after closing (the mirror
+# retention pattern); the ledger is a matching table, not a
+# history.
+FORWARD_MAX_AGE_SECS = 24 * 3600  # a forward still open
+# after a day is expired by the watcher and the owner told.
+FORWARD_WARN_AGE_SECS = 30 * 60  # the watcher tells the
+# owner once when a reply is still missing after this long.
+FORWARD_STATUSES = ("open", "queued", "delivered", "expired",
+                    "cancelled", "failed")
+FORWARD_CLOSE_STATUSES = ("delivered", "expired", "cancelled",
+                          "failed")
+RENAME_PENDING_TTL_SECS = 10 * 60  # the owner is asked for
+# the new name in the message right after the tap; a pending
+# rename older than this is forgotten, never consumed late.
+CHAT_NAME_MAX_CHARS = 80  # rename validation cap (design
+# section 7): over-long names are refused, never truncated.
+
+
+def _validate_route_target_id(value):
+    """Validate an app chat id for routing state: an opaque
+    non-empty string with no control or format characters,
+    capped in length. Returns the stripped id, or None. App
+    chat ids are NOT Telegram chat ids — they are never parsed
+    as numbers and never used as a send target; the value only
+    ever names a Muse chat for the worker's agent-layer
+    tools."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > ROUTE_TARGET_ID_MAX:
+        return None
+    if any(unicodedata.category(ch) in ("Cc", "Cf")
+           for ch in cleaned):
+        return None
+    return cleaned
+
+
+def chat_routing_path(runtime_dir):
+    return os.path.join(runtime_dir, CHAT_ROUTING_FILE)
+
+
+def chat_routing_lock(runtime_dir):
+    return _StopMarkerLock(runtime_dir, CHAT_ROUTING_LOCK_FILE)
+
+
+def load_chat_route(runtime_dir):
+    """The current route dict, or None when no route is
+    active. A missing or corrupt file reads as no route (the
+    bridge default), and a stored record whose target id no
+    longer validates is dropped rather than trusted."""
+    if not runtime_dir:
+        return None
+    data = load_json_file(chat_routing_path(runtime_dir))
+    if not isinstance(data, dict):
+        return None
+    route = data.get("route")
+    if not isinstance(route, dict):
+        return None
+    if _validate_route_target_id(route.get("target_chat_id")) \
+            is None:
+        return None
+    return dict(route)
+
+
+def route_get(runtime_dir):
+    """The active chat route, or None. This is the single read
+    the scan, the fast lane and the worker all share, so they
+    can never disagree about whether routing is on."""
+    return load_chat_route(runtime_dir)
+
+
+def route_set(runtime_dir, target_chat_id, target_name,
+              provider=None, list_key=None, now=None):
+    """Record the current route. The display name and provider
+    are snapshots for display only (sanitized single lines);
+    the fresh chat list stays the source of truth for names.
+    Raises ValueError for a target id that does not validate —
+    a route is only ever written from a validated worker flow
+    (a bound callback consume or a typed /chats command)."""
+    cleaned = _validate_route_target_id(target_chat_id)
+    if cleaned is None:
+        raise ValueError("route_set refused: bad target_chat_id")
+    current = time.time() if now is None else float(now)
+    route = {
+        "target_chat_id": cleaned,
+        "target_name": sanitize_mirror_field(
+            target_name, ROUTE_NAME_LIMIT),
+        "provider": sanitize_mirror_field(
+            provider, ROUTE_PROVIDER_LIMIT)
+        if isinstance(provider, str) else None,
+        "selected_at": current,
+        "list_key": list_key if isinstance(list_key, str)
+        and list_key else None,
+    }
+    with chat_routing_lock(runtime_dir):
+        atomic_write_json(chat_routing_path(runtime_dir),
+                          {"route": route})
+    return dict(route)
+
+
+def route_clear(runtime_dir):
+    """Clear the current route (back to the Telegram default).
+    Returns True when a route was active."""
+    with chat_routing_lock(runtime_dir):
+        existed = load_chat_route(runtime_dir) is not None
+        atomic_write_json(chat_routing_path(runtime_dir),
+                          {"route": None})
+        return existed
+
+
+def chat_forwards_path(runtime_dir):
+    return os.path.join(runtime_dir, CHAT_FORWARDS_FILE)
+
+
+def chat_forwards_lock(runtime_dir):
+    return _StopMarkerLock(runtime_dir, CHAT_FORWARDS_LOCK_FILE)
+
+
+def _load_forwards(runtime_dir):
+    """The forwards mapping as {"items": {...}}. A missing or
+    corrupt file reads as empty; malformed records are dropped
+    rather than crashing a cycle."""
+    if not runtime_dir:
+        return {"items": {}}
+    data = load_json_file(chat_forwards_path(runtime_dir))
+    if not isinstance(data, dict):
+        return {"items": {}}
+    raw = data.get("items")
+    if not isinstance(raw, dict):
+        return {"items": {}}
+    items = {}
+    for forward_id, rec in raw.items():
+        if isinstance(forward_id, str) and forward_id \
+                and isinstance(rec, dict) \
+                and rec.get("status") in FORWARD_STATUSES \
+                and _validate_route_target_id(
+                    rec.get("target_chat_id")) is not None:
+            items[forward_id] = rec
+    return {"items": items}
+
+
+def _prune_forwards(items, now):
+    """Drop closed forwards whose closing is older than the
+    retention window. Open and queued records are never
+    pruned. Returns the number removed. Runs inside the
+    forwards lock."""
+    removed = 0
+    for forward_id in list(items):
+        rec = items[forward_id]
+        if rec.get("status") in ("open", "queued"):
+            continue
+        closed_at = parse_timestamp(rec.get("closed_at"))
+        if closed_at is None:
+            closed_at = parse_timestamp(rec.get("sent_at"))
+        if closed_at is not None \
+                and now - closed_at > FORWARD_CLOSED_RETENTION_SECS:
+            del items[forward_id]
+            removed += 1
+    return removed
+
+
+def _forward_record(target_chat_id, target_name, provider,
+                    owner_key, status, now):
+    return {
+        "target_chat_id": target_chat_id,
+        "target_name": sanitize_mirror_field(
+            target_name, ROUTE_NAME_LIMIT),
+        "provider": sanitize_mirror_field(
+            provider, ROUTE_PROVIDER_LIMIT)
+        if isinstance(provider, str) else None,
+        "owner_key": owner_key,
+        "submission_id": None,
+        "sent_at": None,
+        "queued_at": now if status == "queued" else None,
+        "status": status,
+        "warned": False,
+        "closed_at": None,
+    }
+
+
+def _validate_owner_key(owner_key):
+    """A forward's owner key is the Telegram handled key of
+    the owner's source message ('chat:message'), so the reply
+    can be threaded back to exactly that message. Anything
+    else is refused: a forward that cannot name its source
+    message must never be recorded."""
+    if not isinstance(owner_key, str):
+        return None
+    parts = owner_key.strip().split(":")
+    if len(parts) != 2:
+        return None
+    chat_id = parse_chat_id(parts[0])
+    try:
+        message_id = int(parts[1])
+    except ValueError:
+        return None
+    if chat_id is None or message_id <= 0:
+        return None
+    return f"{chat_id}:{message_id}"
+
+
+def forward_open(runtime_dir, target_chat_id, target_name,
+                 owner_key, provider=None, submission_id=None,
+                 now=None):
+    """Open a forward to a destination chat, or return the
+    one already open for it. Returns (record, created): the
+    one-open-per-chat rule is the design's ambiguity guard —
+    while a forward to a chat is open, later messages to the
+    same chat QUEUE (forward_enqueue) instead of opening a
+    second forward, so a returning handoff can only ever
+    match one record. The record is metadata only: the
+    message itself stays in the inbox under owner_key and is
+    never copied here."""
+    cleaned = _validate_route_target_id(target_chat_id)
+    if cleaned is None:
+        raise ValueError("forward_open refused: bad target")
+    key = _validate_owner_key(owner_key)
+    if key is None:
+        raise ValueError("forward_open refused: bad owner_key")
+    current = time.time() if now is None else float(now)
+    with chat_forwards_lock(runtime_dir):
+        items = _load_forwards(runtime_dir)["items"]
+        for forward_id, rec in items.items():
+            if rec.get("target_chat_id") == cleaned \
+                    and rec.get("status") == "open":
+                existing = dict(rec)
+                existing["forward_id"] = forward_id
+                return existing, False
+        forward_id = secrets.token_hex(8)
+        rec = _forward_record(cleaned, target_name, provider,
+                              key, "open", current)
+        rec["submission_id"] = submission_id \
+            if isinstance(submission_id, str) and submission_id \
+            else None
+        rec["sent_at"] = current
+        items[forward_id] = rec
+        _prune_forwards(items, current)
+        atomic_write_json(chat_forwards_path(runtime_dir),
+                          {"items": items})
+        created = dict(rec)
+        created["forward_id"] = forward_id
+        return created, True
+
+
+def forward_enqueue(runtime_dir, target_chat_id, target_name,
+                    owner_key, provider=None, now=None):
+    """Queue a message behind the open forward to the same
+    chat. Queued records carry only the source message's
+    owner key; when the open forward closes, the worker
+    promotes the oldest queued record (forward_mark_sent)
+    and forwards the message it re-reads from the inbox."""
+    cleaned = _validate_route_target_id(target_chat_id)
+    if cleaned is None:
+        raise ValueError("forward_enqueue refused: bad target")
+    key = _validate_owner_key(owner_key)
+    if key is None:
+        raise ValueError("forward_enqueue refused: bad owner_key")
+    current = time.time() if now is None else float(now)
+    with chat_forwards_lock(runtime_dir):
+        items = _load_forwards(runtime_dir)["items"]
+        forward_id = secrets.token_hex(8)
+        rec = _forward_record(cleaned, target_name, provider,
+                              key, "queued", current)
+        items[forward_id] = rec
+        _prune_forwards(items, current)
+        atomic_write_json(chat_forwards_path(runtime_dir),
+                          {"items": items})
+        created = dict(rec)
+        created["forward_id"] = forward_id
+        return created
+
+
+def forward_get(runtime_dir, forward_id):
+    """One forward record by id (a copy carrying its
+    forward_id), or None."""
+    rec = _load_forwards(runtime_dir)["items"].get(forward_id)
+    if not isinstance(rec, dict):
+        return None
+    found = dict(rec)
+    found["forward_id"] = forward_id
+    return found
+
+
+def forward_open_for(runtime_dir, target_chat_id):
+    """The open forward to a chat, or None — the record a
+    returning handoff from that chat matches."""
+    cleaned = _validate_route_target_id(target_chat_id)
+    if cleaned is None:
+        return None
+    for forward_id, rec in _load_forwards(
+            runtime_dir)["items"].items():
+        if rec.get("target_chat_id") == cleaned \
+                and rec.get("status") == "open":
+            found = dict(rec)
+            found["forward_id"] = forward_id
+            return found
+    return None
+
+
+def forward_next_queued(runtime_dir, target_chat_id):
+    """The oldest queued forward to a chat, or None."""
+    cleaned = _validate_route_target_id(target_chat_id)
+    if cleaned is None:
+        return None
+    queued = [
+        (rec.get("queued_at") or 0, forward_id, rec)
+        for forward_id, rec in _load_forwards(
+            runtime_dir)["items"].items()
+        if rec.get("target_chat_id") == cleaned
+        and rec.get("status") == "queued"]
+    if not queued:
+        return None
+    queued.sort()
+    _at, forward_id, rec = queued[0]
+    found = dict(rec)
+    found["forward_id"] = forward_id
+    return found
+
+
+def forward_list(runtime_dir):
+    """All open and queued forwards, oldest first, each
+    carrying its forward_id: {"open": [...], "queued": [...]}.
+    This is what the worker and the forwards watcher read."""
+    listing = {"open": [], "queued": []}
+    items = _load_forwards(runtime_dir)["items"]
+    for forward_id, rec in items.items():
+        status = rec.get("status")
+        if status not in listing:
+            continue
+        entry = dict(rec)
+        entry["forward_id"] = forward_id
+        listing[status].append(entry)
+    for status in listing:
+        listing[status].sort(
+            key=lambda r: r.get("sent_at") or r.get("queued_at")
+            or 0)
+    return listing
+
+
+def forward_mark_sent(runtime_dir, forward_id, submission_id,
+                      now=None):
+    """Promote a queued forward to open once its message has
+    actually been sent on. Refused (None) while another
+    forward to the same chat is open — the one-open rule is
+    enforced here too, not only at forward_open, so two
+    promotions can never race into two open records."""
+    current = time.time() if now is None else float(now)
+    with chat_forwards_lock(runtime_dir):
+        items = _load_forwards(runtime_dir)["items"]
+        rec = items.get(forward_id)
+        if not isinstance(rec, dict) \
+                or rec.get("status") != "queued":
+            return None
+        for other_id, other in items.items():
+            if other_id != forward_id \
+                    and other.get("target_chat_id") \
+                    == rec.get("target_chat_id") \
+                    and other.get("status") == "open":
+                return None
+        rec = dict(rec)
+        rec["status"] = "open"
+        rec["submission_id"] = submission_id \
+            if isinstance(submission_id, str) and submission_id \
+            else None
+        rec["sent_at"] = current
+        items[forward_id] = rec
+        atomic_write_json(chat_forwards_path(runtime_dir),
+                          {"items": items})
+        sent = dict(rec)
+        sent["forward_id"] = forward_id
+        return sent
+
+
+def forward_note_warned(runtime_dir, forward_id, now=None):
+    """Mark an open forward as warned (the watcher told the
+    owner the reply is still missing after the warn age), so
+    the notice is sent once, not every cycle. Returns the
+    updated record, or None."""
+    current = time.time() if now is None else float(now)
+    with chat_forwards_lock(runtime_dir):
+        items = _load_forwards(runtime_dir)["items"]
+        rec = items.get(forward_id)
+        if not isinstance(rec, dict) \
+                or rec.get("status") != "open":
+            return None
+        rec = dict(rec)
+        rec["warned"] = True
+        rec["warned_at"] = current
+        items[forward_id] = rec
+        atomic_write_json(chat_forwards_path(runtime_dir),
+                          {"items": items})
+        updated = dict(rec)
+        updated["forward_id"] = forward_id
+        return updated
+
+
+def forward_close(runtime_dir, forward_id, status, now=None):
+    """Close one open or queued forward with its final status
+    (delivered/expired/cancelled/failed). A forward closes
+    exactly once: an already-closed or unknown id returns
+    None, so a reply can never be delivered twice off one
+    record."""
+    if status not in FORWARD_CLOSE_STATUSES:
+        raise ValueError(
+            "forward_close refused: bad status %r" % (status,))
+    current = time.time() if now is None else float(now)
+    with chat_forwards_lock(runtime_dir):
+        items = _load_forwards(runtime_dir)["items"]
+        rec = items.get(forward_id)
+        if not isinstance(rec, dict) \
+                or rec.get("status") not in ("open", "queued"):
+            return None
+        rec = dict(rec)
+        rec["status"] = status
+        rec["closed_at"] = current
+        items[forward_id] = rec
+        _prune_forwards(items, current)
+        atomic_write_json(chat_forwards_path(runtime_dir),
+                          {"items": items})
+        closed = dict(rec)
+        closed["forward_id"] = forward_id
+        return closed
+
+
+def forward_expire_stale(runtime_dir, max_age_secs=None,
+                         now=None):
+    """Expire forwards that have waited past the hard cap
+    (default FORWARD_MAX_AGE_SECS): an open forward whose
+    reply never came, and a queued forward that never got
+    promoted. Returns the expired records (oldest first) so
+    the watcher can tell the owner about each one; a forward
+    is expired exactly once, by this transition, so the
+    notice cannot repeat."""
+    max_age = FORWARD_MAX_AGE_SECS if max_age_secs is None \
+        else float(max_age_secs)
+    if not (max_age > 0):
+        max_age = FORWARD_MAX_AGE_SECS
+    current = time.time() if now is None else float(now)
+    expired = []
+    with chat_forwards_lock(runtime_dir):
+        items = _load_forwards(runtime_dir)["items"]
+        for forward_id in sorted(items):
+            rec = items[forward_id]
+            if rec.get("status") == "open":
+                started = parse_timestamp(rec.get("sent_at"))
+            elif rec.get("status") == "queued":
+                started = parse_timestamp(rec.get("queued_at"))
+            else:
+                continue
+            if started is None or current - started <= max_age:
+                continue
+            rec = dict(rec)
+            rec["status"] = "expired"
+            rec["closed_at"] = current
+            items[forward_id] = rec
+            entry = dict(rec)
+            entry["forward_id"] = forward_id
+            expired.append(entry)
+        if expired:
+            _prune_forwards(items, current)
+            atomic_write_json(chat_forwards_path(runtime_dir),
+                              {"items": items})
+        return expired
+
+
+def chat_rename_pending_path(runtime_dir):
+    return os.path.join(runtime_dir, CHAT_RENAME_PENDING_FILE)
+
+
+def chat_rename_pending_lock(runtime_dir):
+    return _StopMarkerLock(
+        runtime_dir, CHAT_RENAME_PENDING_LOCK_FILE)
+
+
+def rename_pending_set(runtime_dir, target_chat_id, old_name,
+                       now=None):
+    """Record that the worker asked the owner for a new name
+    for one chat (they tapped its rename button). The owner's
+    next free typed message is then the name input for THIS
+    operation only — data, never a command and never a route
+    change. One pending rename at a time; a new tap replaces
+    the old one."""
+    cleaned = _validate_route_target_id(target_chat_id)
+    if cleaned is None:
+        raise ValueError(
+            "rename_pending_set refused: bad target_chat_id")
+    current = time.time() if now is None else float(now)
+    pending = {
+        "target_chat_id": cleaned,
+        "old_name": sanitize_mirror_field(
+            old_name, ROUTE_NAME_LIMIT),
+        "created_at": current,
+    }
+    with chat_rename_pending_lock(runtime_dir):
+        atomic_write_json(
+            chat_rename_pending_path(runtime_dir),
+            {"pending": pending})
+    return dict(pending)
+
+
+def rename_pending_get(runtime_dir, now=None,
+                       ttl_secs=RENAME_PENDING_TTL_SECS):
+    """The pending rename, or None when there is none or it
+    has outlived its TTL — a stale ask is forgotten rather
+    than consuming a message the owner meant as conversation."""
+    if not runtime_dir:
+        return None
+    current = time.time() if now is None else float(now)
+    data = load_json_file(chat_rename_pending_path(runtime_dir))
+    if not isinstance(data, dict):
+        return None
+    pending = data.get("pending")
+    if not isinstance(pending, dict):
+        return None
+    if _validate_route_target_id(pending.get("target_chat_id")) \
+            is None:
+        return None
+    created = parse_timestamp(pending.get("created_at"))
+    if created is None or current - created > ttl_secs:
+        return None
+    return dict(pending)
+
+
+def rename_pending_clear(runtime_dir):
+    """Forget the pending rename (the name arrived, a command
+    cancelled it, or it was consumed into a preview). Returns
+    True when a record was stored — TTL or not, so the caller
+    can tell a real cancellation from a no-op."""
+    with chat_rename_pending_lock(runtime_dir):
+        data = load_json_file(
+            chat_rename_pending_path(runtime_dir))
+        existed = isinstance(data, dict) \
+            and isinstance(data.get("pending"), dict) \
+            and _validate_route_target_id(
+                data["pending"].get("target_chat_id")) is not None
+        atomic_write_json(
+            chat_rename_pending_path(runtime_dir),
+            {"pending": None})
+        return existed
+
+
+def validate_chat_name(raw):
+    """Validate a proposed chat name (design section 7).
+    Returns (name, None) or (None, reason) with reason one of
+    "empty", "too_long", "control_chars". Whitespace runs
+    collapse to single spaces and the ends are trimmed, but
+    nothing is silently truncated and no control or format
+    character survives: a name that would break the list or
+    forge a line in it is refused, with the reason, so the
+    worker can explain instead of guessing."""
+    if not isinstance(raw, str):
+        return None, "empty"
+    if any(unicodedata.category(ch) in ("Cc", "Cf")
+           for ch in raw):
+        return None, "control_chars"
+    name = " ".join(raw.split())
+    if not name:
+        return None, "empty"
+    if len(name) > CHAT_NAME_MAX_CHARS:
+        return None, "too_long"
+    return name, None
+
+
 # --- Version ------------------------------------------------------------
 def bridge_version():
     """The bridge version, read from the VERSION file at the
@@ -1205,7 +1806,7 @@ def classify(update, owner_id, allow_groups=False):
         base["media_group_id"] = media_group_id
     # A reply to an earlier message: carry the target id so
     # consumers can tell a reply from a fresh standalone
-    # message (the Groq fast lane, for one, must never treat
+    # message (the fast lane, for one, must never treat
     # a reply as a fresh simple message — its meaning lives
     # in the message it answers).
     reply_to = msg.get("reply_to_message")
