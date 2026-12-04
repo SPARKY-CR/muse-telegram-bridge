@@ -3542,13 +3542,39 @@ def _mirror_send_result_id(results):
     return None
 
 
+def _mirror_edit_error_text(exc):
+    """Text to classify an edit error by: str(exc) plus, for
+    an HTTPError, the response body. A real Telegram edit
+    failure raises HTTPError whose str() is only 'HTTP Error
+    400: Bad Request' — the description ('Bad Request:
+    message to edit not found') lives in the body (round-4
+    review item 1: the classifier never matched a real
+    Telegram error, so reconcile_abandoned never fired in
+    production). The body is a stream, but nothing after
+    this point needs it again — the callers only keep the
+    text."""
+    text = str(exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        body = _http_error_body(exc)
+        if body:
+            text = text + " " + body
+    return text
+
+
 def _mirror_edit_error_is_gone(exc):
     """True when an edit error means the message is gone for
     good (N4): Telegram's 'message to edit not found' (the
     owner deleted the mirror message) or 'message can't be
     edited' (too old to edit). Any other error is transient
-    and retried by the next cycle."""
-    text = str(exc).lower()
+    and retried by the next cycle. `exc` may be an exception
+    or the error text already extracted from one — the
+    reconcile helper returns text, not the exception, so the
+    classifier must accept both."""
+    if isinstance(exc, str):
+        text = exc
+    else:
+        text = _mirror_edit_error_text(exc)
+    text = text.lower()
     return "message to edit not found" in text \
         or "message can't be edited" in text
 
@@ -3654,7 +3680,11 @@ def _mirror_reconcile_to_stored(runtime, approval_id, edit_fn):
                 runtime_dir=runtime))
         return True, None
     except Exception as exc:
-        return False, str(exc)
+        # The error text must carry the HTTPError body: the
+        # classifier matches on it, and str(exc) alone
+        # ('HTTP Error 400: Bad Request') never contains the
+        # description (round-4 review item 1).
+        return False, _mirror_edit_error_text(exc)
 
 
 def mirror_resolve(approval_id, status, time_text=None,

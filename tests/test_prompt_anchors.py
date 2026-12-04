@@ -54,8 +54,11 @@ ANCHORS = [
     "a payload naming a command outside the confirm set",
     # Suggestion 3: a resolved item flagged needs_reconcile
     # is retried through mirror_resolve with its stored
-    # status.
+    # status. The flag is also cleared when the helper gives
+    # up on a gone message (reconcile_abandoned) — the
+    # watcher must tell "fixed" from "gave up".
     "re-run `mirror_resolve` with its stored status",
+    "reconcile_abandoned",
     # N3: /approvals answers are built with approvals_format
     # so the fixed notice line is always present.
     "never hand-write the notice line",

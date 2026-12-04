@@ -825,7 +825,7 @@ MUTATIONS = [
      "test_core_rule_anchors_present"),
     ("approvals suggestion 3: the needs_reconcile retry is in the prompt",
      "docs/worker-prompt.md",
-     "A resolved item flagged `needs_reconcile: true` in `mirror_list` still shows the wrong text: re-run `mirror_resolve` with its stored status to retry the edit; the helper clears the flag once the message matches.",
+     "A resolved item flagged `needs_reconcile: true` in `mirror_list` still shows the wrong text: re-run `mirror_resolve` with its stored status to retry the edit; the helper clears the flag once the message matches, or gives up with `reconcile_abandoned: true` when the message is gone for good — either way the flag is gone, and only `mirror_list` shows whether the message was fixed or abandoned. A message that still exists but is too old to edit keeps its stale 'pending' text after giving up; the real outcome lives in `mirror_list` only.",
      "",
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
@@ -1032,6 +1032,29 @@ MUTATIONS = [
      "            if False:  # mutation: gone messages retried forever",
      "test_approvals.TestMirrorFlow."
      "test_flagged_reconcile_gives_up_on_deleted_message"),
+    ("approvals: gone classifier reads the HTTPError body",
+     "bin/telegram.py",
+     "    text = str(exc)\n"
+     "    if isinstance(exc, urllib.error.HTTPError):\n"
+     "        body = _http_error_body(exc)\n"
+     "        if body:\n"
+     "            text = text + \" \" + body\n"
+     "    return text",
+     "    text = str(exc)\n"
+     "    return text  # mutation: HTTPError body never read",
+     "test_approvals.TestMirrorFlow."
+     "test_flagged_reconcile_gives_up_on_http_error_body"),
+    ("approvals: reconcile error text carries the HTTPError body",
+     "bin/telegram.py",
+     "        # The error text must carry the HTTPError body: the\n"
+     "        # classifier matches on it, and str(exc) alone\n"
+     "        # ('HTTP Error 400: Bad Request') never contains the\n"
+     "        # description (round-4 review item 1).\n"
+     "        return False, _mirror_edit_error_text(exc)",
+     "        return False, str(exc)  # mutation: body dropped "
+     "from reconcile error",
+     "test_approvals.TestMirrorFlow."
+     "test_flagged_reconcile_gives_up_on_http_error_body"),
     ("approvals: edit failure re-reads for a winner",
      "bin/telegram.py",
      "            if current_item is not None \\\n"

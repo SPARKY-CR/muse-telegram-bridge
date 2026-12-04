@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 import io
 from unittest import mock
@@ -170,6 +171,21 @@ class TestApprovalsGate(unittest.TestCase):
             self.assertEqual(
                 bridge_common.normalize_command_name(raw),
                 expected, repr(raw))
+
+def _telegram_http_error(description):
+    """A real Telegram-shaped HTTPError: str() is only
+    'HTTP Error 400: Bad Request' — the description lives in
+    the body, exactly as in production (round-4 review
+    item 1: a RuntimeError carrying the phrase in its
+    message does NOT reproduce this)."""
+    body = json.dumps({
+        "ok": False, "error_code": 400,
+        "description": "Bad Request: " + description,
+    }).encode()
+    return urllib.error.HTTPError(
+        "https://api.telegram.org/botX/editMessageText",
+        400, "Bad Request", {}, io.BytesIO(body))
+
 
 class TestMirrorState(unittest.TestCase):
     def test_record_is_idempotent(self):
@@ -850,6 +866,71 @@ class TestMirrorFlow(unittest.TestCase):
             self.assertFalse(retry["edited"])
             self.assertEqual(len(calls), 2)
 
+    def test_flagged_reconcile_gives_up_on_http_error_body(
+            self):
+        # Round-4 review item 1: a real Telegram edit
+        # failure raises HTTPError whose str() is only
+        # 'HTTP Error 400: Bad Request' — the 'message to
+        # edit not found' description lives in the body.
+        # The classifier must read the body, or the flag is
+        # never cleared in production and the item is
+        # retried on every cycle until the 7-day prune.
+        with tempfile.TemporaryDirectory() as d:
+            self._resolved_flagged_item(d)
+            calls = []
+
+            def edit_gone(chat_id, message_id, text):
+                calls.append((chat_id, message_id))
+                raise _telegram_http_error(
+                    "message to edit not found")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2001.0, edit_fn=edit_gone)
+            self.assertFalse(result["edited"])
+            self.assertTrue(result.get("reconcile_abandoned"))
+            self.assertIn("message to edit not found",
+                          result.get("reconcile_error", ""))
+            self.assertNotIn(
+                "needs_reconcile",
+                bridge_common.mirror_get(d, "appr-1"))
+            # A later cycle does not retry it again.
+            again = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2002.0, edit_fn=edit_gone)
+            self.assertEqual(again["reason"], "already_resolved")
+            self.assertFalse(again["edited"])
+            self.assertNotIn("reconcile_abandoned", again)
+            self.assertEqual(len(calls), 1)
+
+    def test_flagged_reconcile_keeps_flag_on_non_gone_http_error_body(  # noqa: E501
+            self):
+        # The classifier must not over-match: an HTTPError
+        # whose body names a different failure keeps the
+        # flag, and the next cycle retries it.
+        with tempfile.TemporaryDirectory() as d:
+            self._resolved_flagged_item(d)
+            calls = []
+
+            def edit_other(chat_id, message_id, text):
+                calls.append(text)
+                raise _telegram_http_error("chat not found")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2001.0, edit_fn=edit_other)
+            self.assertFalse(result["edited"])
+            self.assertNotIn("reconcile_abandoned", result)
+            self.assertIn("reconcile_error", result)
+            self.assertTrue(
+                bridge_common.mirror_get(
+                    d, "appr-1").get("needs_reconcile"))
+            retry = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2002.0, edit_fn=edit_other)
+            self.assertFalse(retry["edited"])
+            self.assertEqual(len(calls), 2)
+
     def test_resolve_orphan_reports_not_edited(self):
         # N2: resolving a claim that never got a message id
         # records the outcome but edits nothing — the result
@@ -951,6 +1032,33 @@ class TestMirrorFlow(unittest.TestCase):
             def gone(chat_id, message_id, text):
                 raise RuntimeError(
                     "Bad Request: message to edit not found")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2000.0, edit_fn=gone)
+            self.assertTrue(result["updated"])
+            self.assertFalse(result["edited"])
+            self.assertTrue(result["message_gone"])
+            self.assertEqual(
+                bridge_common.mirror_get(d, "appr-1")["status"],
+                "allowed")
+
+    def test_resolve_deleted_message_via_http_error_body(self):
+        # Round-4 review item 1, N4 path: the same 'gone'
+        # decision must fire when the failure is a real
+        # HTTPError whose body (not str()) carries the
+        # description — here the second phrase, 'message
+        # can't be edited' (too old to edit).
+        with tempfile.TemporaryDirectory() as d:
+            _owner_runtime(d)
+            telegram.mirror_notify(
+                "appr-1", kind_label="send email",
+                target="example.com", runtime_dir=d, now=1000.0,
+                send_fn=self._send_ok([]))
+
+            def gone(chat_id, message_id, text):
+                raise _telegram_http_error(
+                    "message can't be edited")
 
             result = telegram.mirror_resolve(
                 "appr-1", "allowed", time_text="10:30",
