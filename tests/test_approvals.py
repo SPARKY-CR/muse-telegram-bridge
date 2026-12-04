@@ -316,6 +316,36 @@ class TestMirrorState(unittest.TestCase):
                     d, max_age_secs=0, now=1400.0),
                 ["appr-old", "appr-young"])
 
+    def test_sweep_nan_and_infinite_age_keep_fresh_claims(self):
+        # A NaN --max-age-secs must not defeat the floor:
+        # max(float("nan"), 60) is nan, so the old code
+        # swept claims that might still be in flight. An
+        # infinite age sweeps nothing at all.
+        with tempfile.TemporaryDirectory() as d:
+            bridge_common.mirror_record_pending(
+                d, "appr-young", OWNER, None, "send email",
+                "example.com", None, now=1000.0)
+            self.assertEqual(
+                bridge_common.mirror_sweep_orphans(
+                    d, max_age_secs=float("nan"), now=1010.0), [])
+            self.assertIsNotNone(
+                bridge_common.mirror_get(d, "appr-young"))
+            # The floor still applies to NaN: old enough
+            # claims are swept.
+            self.assertEqual(
+                bridge_common.mirror_sweep_orphans(
+                    d, max_age_secs=float("nan"), now=1400.0),
+                ["appr-young"])
+            bridge_common.mirror_record_pending(
+                d, "appr-old", OWNER, None, "open site",
+                "example.com", None, now=1000.0)
+            self.assertEqual(
+                bridge_common.mirror_sweep_orphans(
+                    d, max_age_secs=float("inf"), now=99999.0),
+                [])
+            self.assertIsNotNone(
+                bridge_common.mirror_get(d, "appr-old"))
+
     def test_sanitizer_drops_format_characters(self):
         # Bidi overrides (U+202E) and zero-width characters
         # must not survive into a notification field, where
@@ -329,6 +359,15 @@ class TestMirrorState(unittest.TestCase):
         self.assertEqual(
             bridge_common.sanitize_mirror_field(
                 "example.com\u202e", 120), "example.com")
+        # A format character between newlines must not
+        # leave a double space: Cf is dropped before
+        # whitespace is collapsed.
+        self.assertEqual(
+            bridge_common.sanitize_mirror_field(
+                "a\n\u200b\nb", 40), "a b")
+        self.assertEqual(
+            bridge_common.sanitize_mirror_field(
+                "a \u200b b", 40), "a b")
         # Ordinary text (including Persian) is untouched.
         self.assertEqual(
             bridge_common.sanitize_mirror_field(
@@ -739,6 +778,78 @@ class TestMirrorFlow(unittest.TestCase):
                 "needs_reconcile",
                 bridge_common.mirror_get(d, "appr-1"))
 
+    def _resolved_flagged_item(self, d):
+        # A resolved item whose message still shows the
+        # wrong text: the setup for the flagged-retry
+        # paths, without racing two resolves.
+        bridge_common.mirror_record_pending(
+            d, "appr-1", OWNER, 555, "send email",
+            "example.com", None, now=1000.0)
+        bridge_common.mirror_mark_resolved(
+            d, "appr-1", "allowed", time_text="10:30",
+            now=2000.0)
+        bridge_common.mirror_mark_needs_reconcile(
+            d, "appr-1", now=2000.0)
+
+    def test_flagged_reconcile_gives_up_on_deleted_message(self):
+        # A flagged re-edit whose message is gone for good
+        # must clear the flag: no later cycle can ever
+        # reconcile a deleted message, so retrying it on
+        # every cycle until the 7-day prune is pure waste.
+        with tempfile.TemporaryDirectory() as d:
+            self._resolved_flagged_item(d)
+            calls = []
+
+            def edit_gone(chat_id, message_id, text):
+                calls.append((chat_id, message_id))
+                raise RuntimeError("message to edit not found")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2001.0, edit_fn=edit_gone)
+            self.assertFalse(result["edited"])
+            self.assertTrue(result.get("reconcile_abandoned"))
+            self.assertNotIn(
+                "needs_reconcile",
+                bridge_common.mirror_get(d, "appr-1"))
+            # A later cycle does not retry it again.
+            again = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2002.0, edit_fn=edit_gone)
+            self.assertEqual(again["reason"], "already_resolved")
+            self.assertFalse(again["edited"])
+            self.assertNotIn("reconcile_abandoned", again)
+            self.assertEqual(len(calls), 1)
+
+    def test_flagged_reconcile_keeps_flag_on_transient_failure(
+            self):
+        # A transient edit failure keeps the flag: the next
+        # cycle must still retry it — only a "gone" error
+        # gives up.
+        with tempfile.TemporaryDirectory() as d:
+            self._resolved_flagged_item(d)
+            calls = []
+
+            def edit_timeout(chat_id, message_id, text):
+                calls.append(text)
+                raise RuntimeError("timeout")
+
+            result = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2001.0, edit_fn=edit_timeout)
+            self.assertFalse(result["edited"])
+            self.assertNotIn("reconcile_abandoned", result)
+            self.assertIn("reconcile_error", result)
+            self.assertTrue(
+                bridge_common.mirror_get(
+                    d, "appr-1").get("needs_reconcile"))
+            # The next cycle retries it.
+            retry = telegram.mirror_resolve(
+                "appr-1", "allowed", time_text="10:30",
+                runtime_dir=d, now=2002.0, edit_fn=edit_timeout)
+            self.assertFalse(retry["edited"])
+            self.assertEqual(len(calls), 2)
+
     def test_resolve_orphan_reports_not_edited(self):
         # N2: resolving a claim that never got a message id
         # records the outcome but edits nothing — the result
@@ -802,6 +913,24 @@ class TestMirrorFlow(unittest.TestCase):
             with redirect_stdout(out):
                 telegram.main(["mirror_sweep", "--runtime-dir", d,
                                "--max-age-secs", "0"])
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["result"]["swept"], [])
+            self.assertIsNotNone(
+                bridge_common.mirror_get(d, "appr-fresh"))
+
+    def test_cli_mirror_sweep_nan_age_keeps_fresh_claim(self):
+        # The NaN floor applies through the CLI too:
+        # --max-age-secs nan must not sweep a claim
+        # recorded moments ago.
+        with tempfile.TemporaryDirectory() as d:
+            _owner_runtime(d)
+            bridge_common.mirror_record_pending(
+                d, "appr-fresh", OWNER, None, "send email",
+                "example.com", None, now=time.time())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                telegram.main(["mirror_sweep", "--runtime-dir", d,
+                               "--max-age-secs", "nan"])
             data = json.loads(out.getvalue())
             self.assertEqual(data["result"]["swept"], [])
             self.assertIsNotNone(

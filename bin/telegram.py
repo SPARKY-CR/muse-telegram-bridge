@@ -3697,6 +3697,22 @@ def mirror_resolve(approval_id, status, time_text=None,
                         "approval_id": approval_id,
                         "status": item.get("status"),
                         "edited": True, "reconciled": True}
+            if error is not None \
+                    and _mirror_edit_error_is_gone(error):
+                # The message is gone for good (deleted, or
+                # too old to edit): no later cycle can ever
+                # reconcile it, so clear the flag instead of
+                # retrying it on every cycle until the
+                # 7-day prune.
+                bridge_common.mirror_clear_needs_reconcile(
+                    runtime, approval_id, now=now)
+                return {"updated": False,
+                        "reason": "already_resolved",
+                        "approval_id": approval_id,
+                        "status": item.get("status"),
+                        "edited": False,
+                        "reconcile_abandoned": True,
+                        "reconcile_error": error}
             return {"updated": False,
                     "reason": "already_resolved",
                     "approval_id": approval_id,

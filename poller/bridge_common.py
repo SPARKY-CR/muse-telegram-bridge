@@ -511,21 +511,34 @@ def sanitize_mirror_field(value, max_len):
     place could visually forge the target in the owner's
     notification — any run of whitespace (including
     newlines) becomes a single space, and the result is
-    capped at max_len characters. A newline in
-    kind/target/time used to forge a fake line such as
-    "Status: ..." inside the notification, and a
-    5000-character value pushed the fixed notice out of the
-    message. Returns None for None; other values are
-    stringified."""
+    capped at max_len characters. Format characters are
+    dropped BEFORE whitespace is collapsed, and control
+    characters AFTER: dropping Cf first keeps
+    "a\\n\\u200b\\nb" from leaving a double space, while
+    a newline is itself Cc, so dropping Cc first would eat
+    the newline before it can become the space separating
+    the words it joined. A newline in kind/target/time
+    used to forge a fake line such as "Status: ..." inside
+    the notification, and a 5000-character value pushed the
+    fixed notice out of the message. Returns None for
+    None; other values are stringified."""
     if value is None:
         return None
-    # Whitespace first: a newline becomes the single space
+    # Format characters first, so a newline that only
+    # survives because a zero-width character sat on it
+    # does not leave a double space behind.
+    text = "".join(
+        ch for ch in str(value)
+        if unicodedata.category(ch) != "Cf")
+    # Then collapse: a newline becomes the single space
     # separating the words it joined, instead of vanishing
     # and gluing them together.
-    text = " ".join(str(value).split())
+    text = " ".join(text.split())
+    # Control characters last: a newline is Cc, so this
+    # pass must not run before the collapse above.
     text = "".join(
         ch for ch in text
-        if unicodedata.category(ch) not in ("Cc", "Cf"))
+        if unicodedata.category(ch) != "Cc")
     return text[:max_len]
 
 
@@ -859,8 +872,12 @@ def mirror_sweep_orphans(runtime_dir, max_age_secs=None,
         if max_age_secs is None else float(max_age_secs)
     # A floor, not just a default: an accidental 0 (or any
     # value under a minute) must not sweep claims that may
-    # still be in flight.
-    max_age = max(max_age, MIRROR_SWEEP_MIN_AGE_SECS)
+    # still be in flight. A plain max() cannot express this:
+    # max(float("nan"), 60) is nan, so a NaN age would sweep
+    # fresh claims — the comparison form floors NaN (and
+    # negatives) too, while infinity still sweeps nothing.
+    if not (max_age >= MIRROR_SWEEP_MIN_AGE_SECS):
+        max_age = MIRROR_SWEEP_MIN_AGE_SECS
     current = time.time() if now is None else float(now)
     swept = []
     with approvals_mirror_lock(runtime_dir):

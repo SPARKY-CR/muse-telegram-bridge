@@ -817,6 +817,18 @@ MUTATIONS = [
      "",
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
+    ("approvals B2-residual: the no-command default is in the prompt",
+     "docs/worker-prompt.md",
+     "a payload without `\"command\"` is treated as sensitive (two-step) by default, and a payload naming a command outside the confirm set (note, progress, done, cancelreminder) is refused outright.",
+     "",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
+    ("approvals suggestion 3: the needs_reconcile retry is in the prompt",
+     "docs/worker-prompt.md",
+     "A resolved item flagged `needs_reconcile: true` in `mirror_list` still shows the wrong text: re-run `mirror_resolve` with its stored status to retry the edit; the helper clears the flag once the message matches.",
+     "",
+     "test_prompt_anchors.TestWorkerPromptAnchors."
+     "test_core_rule_anchors_present"),
     ("approvals: /approvals is a read-only gate command",
      "poller/bridge_common.py",
      "    \"search\", \"tasks\", \"reminders\", \"privacy\", \"approvals\",",
@@ -963,10 +975,19 @@ MUTATIONS = [
      "test_notify_reports_mapping_swept"),
     ("approvals: sweep has a minimum age",
      "poller/bridge_common.py",
-     "    max_age = max(max_age, MIRROR_SWEEP_MIN_AGE_SECS)",
-     "    max_age = max_age  # mutation: sweep floor off",
+     "    if not (max_age >= MIRROR_SWEEP_MIN_AGE_SECS):\n"
+     "        max_age = MIRROR_SWEEP_MIN_AGE_SECS",
+     "    pass  # mutation: sweep floor off",
      "test_approvals.TestMirrorState."
      "test_sweep_has_a_minimum_age"),
+    ("approvals: NaN sweep age is floored, not passed through",
+     "poller/bridge_common.py",
+     "    if not (max_age >= MIRROR_SWEEP_MIN_AGE_SECS):\n"
+     "        max_age = MIRROR_SWEEP_MIN_AGE_SECS",
+     "    max_age = max(max_age, MIRROR_SWEEP_MIN_AGE_SECS)"
+     "  # mutation: NaN defeats the floor",
+     "test_approvals.TestMirrorState."
+     "test_sweep_nan_and_infinite_age_keep_fresh_claims"),
     ("approvals: edit failures need the time window",
      "bin/telegram.py",
      "            window_ok = first_failed is not None \\\n"
@@ -1004,6 +1025,13 @@ MUTATIONS = [
      "        if False:  # mutation: flagged items never retried",
      "test_approvals.TestMirrorFlow."
      "test_loser_reedit_failure_flagged_and_retried"),
+    ("approvals: flagged reconcile gives up on a deleted message",
+     "bin/telegram.py",
+     "            if error is not None \\\n"
+     "                    and _mirror_edit_error_is_gone(error):",
+     "            if False:  # mutation: gone messages retried forever",
+     "test_approvals.TestMirrorFlow."
+     "test_flagged_reconcile_gives_up_on_deleted_message"),
     ("approvals: edit failure re-reads for a winner",
      "bin/telegram.py",
      "            if current_item is not None \\\n"
@@ -1013,8 +1041,36 @@ MUTATIONS = [
      "test_edit_failure_after_concurrent_resolve_reconciles"),
     ("approvals: sanitizer drops format characters",
      "poller/bridge_common.py",
-     "        if unicodedata.category(ch) not in (\"Cc\", \"Cf\"))",
-     "        if unicodedata.category(ch) != \"Cc\")  # mutation: Cf kept",
+     "    text = \"\".join(\n"
+     "        ch for ch in str(value)\n"
+     "        if unicodedata.category(ch) != \"Cf\")",
+     "    text = \"\".join(\n"
+     "        ch for ch in str(value)\n"
+     "        if True)  # mutation: Cf kept",
+     "test_approvals.TestMirrorState."
+     "test_sanitizer_drops_format_characters"),
+    ("approvals: sanitizer drops Cf before collapsing whitespace",
+     "poller/bridge_common.py",
+     "    # Format characters first, so a newline that only\n"
+     "    # survives because a zero-width character sat on it\n"
+     "    # does not leave a double space behind.\n"
+     "    text = \"\".join(\n"
+     "        ch for ch in str(value)\n"
+     "        if unicodedata.category(ch) != \"Cf\")\n"
+     "    # Then collapse: a newline becomes the single space\n"
+     "    # separating the words it joined, instead of vanishing\n"
+     "    # and gluing them together.\n"
+     "    text = \" \".join(text.split())\n"
+     "    # Control characters last: a newline is Cc, so this\n"
+     "    # pass must not run before the collapse above.\n"
+     "    text = \"\".join(\n"
+     "        ch for ch in text\n"
+     "        if unicodedata.category(ch) != \"Cc\")",
+     "    text = \" \".join(str(value).split())\n"
+     "    text = \"\".join(\n"
+     "        ch for ch in text\n"
+     "        if unicodedata.category(ch) not in (\"Cc\", \"Cf\"))"
+     "  # mutation: whitespace first, Cf dropped after",
      "test_approvals.TestMirrorState."
      "test_sanitizer_drops_format_characters"),
     ("approvals: mirror record is idempotent",
@@ -1052,8 +1108,8 @@ MUTATIONS = [
      "test_format_pending_sanitizes_free_fields"),
     ("approvals N3: mirror fields collapse whitespace",
      "poller/bridge_common.py",
-     "    text = \" \".join(str(value).split())",
-     "    text = str(value)  # mutation: newlines kept",
+     "    text = \" \".join(text.split())",
+     "    text = text  # mutation: newlines kept",
      "test_approvals.TestMirrorFlow."
      "test_format_pending_sanitizes_free_fields"),
     ("approvals N2: orphan sweep drops only stale claims",

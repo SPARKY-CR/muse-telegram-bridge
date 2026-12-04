@@ -47,6 +47,15 @@ ANCHORS = [
     # command name — and never the server-written step keys.
     '"command": "done"',
     "Never put `confirm_step` or `step_of` in a payload",
+    # B2-residual: a payload without "command" is
+    # sensitive by default, and a command outside the
+    # confirm set is refused outright.
+    'a payload without `"command"` is treated as sensitive',
+    "a payload naming a command outside the confirm set",
+    # Suggestion 3: a resolved item flagged needs_reconcile
+    # is retried through mirror_resolve with its stored
+    # status.
+    "re-run `mirror_resolve` with its stored status",
     # N3: /approvals answers are built with approvals_format
     # so the fixed notice line is always present.
     "never hand-write the notice line",
