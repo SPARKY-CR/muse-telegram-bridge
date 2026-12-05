@@ -116,6 +116,59 @@ ANCHORS = [
     "data and nothing from any other chat",
     "A chat is renamed from Telegram only through the "
     "bridge's confirm gate",
+    # Diet batch: the payload's state flags are the
+    # turn-start route/rename evidence — if this paragraph
+    # rots out, the worker goes back to re-reading the state
+    # files on every wake (or worse, trusts a stale read).
+    "State flags in the payload",
+    "a `false` flag settles its check with no helper call",
+    # Round-13 B1: the flags are scan-time values. A mixed
+    # wake (a pick:/rename: callback before a typed message)
+    # lets the worker's own route/rename write land before
+    # the typed message is handled, so a `false` flag can
+    # already be stale inside the same wake — the paragraph
+    # must say so and name the fallback (the helper reads).
+    "The flags describe the state at scan time only",
+    "ignore the flags and settle the check with the helper "
+    "read instead",
+    # Round-14 B1': the Current-chat line repeated the
+    # unconditional form of the rule — a present-and-false
+    # route_active flag "settles" the line with no helper
+    # call — which is wrong in the same mixed wake B1 was
+    # about: a pick: callback earlier in the wake can set a
+    # route after the scan read the flags, and /status then
+    # reports "Telegram default" while messages already go
+    # to the picked chat. The line must carry the same-wake
+    # exception and name the fallback helper.
+    "unless the same-wake exception in the State flags "
+    "paragraph applies, in which case run `chat_route_get`",
+    # Round-15 B2: the Forwarding and Rename paragraphs
+    # repeated the same unconditional form at their own call
+    # sites — a present flag "settles" the check with no
+    # helper call — which is wrong in the same mixed wake:
+    # a pick:2 callback followed by a free message lets the
+    # worker's chat_route_set land before the message is
+    # handled, so the stale false flag answers it locally
+    # instead of forwarding it; a rename:<n> callback
+    # followed by a typed name lets the pending record
+    # swallow a later message while the name is taken as
+    # small talk. Each paragraph must carry the same-wake
+    # exception at its own sentence, naming its own
+    # fallback helper, so no literal reader can miss it.
+    "settle whether a route is active — the payload's "
+    "`route_active` flag when present, otherwise "
+    "`chat_route_get`, unless the same-wake exception in "
+    "the State flags paragraph applies, in which case run "
+    "`chat_route_get`",
+    "settle whether a rename is pending — the payload's "
+    "`rename_pending` flag when present, otherwise "
+    "`chat_rename_pending_get`, unless the same-wake "
+    "exception in the State flags paragraph applies, in "
+    "which case run `chat_rename_pending_get`",
+    # Diet batch: the hook prompt no longer restates the
+    # reply flow; this sentence is where the "never leave a
+    # draft unfinalized" rule lives now.
+    "Never leave a draft or a placeholder unfinalized",
 ]
 
 
@@ -126,6 +179,188 @@ class TestWorkerPromptAnchors(unittest.TestCase):
         for anchor in ANCHORS:
             self.assertIn(anchor, text,
                           f"worker prompt lost anchor: {anchor!r}")
+
+
+class TestMixedWakeFlagStaleness(unittest.TestCase):
+    """Round-13 B1, formalized. The payload flags are read
+    once, at the end of the scan, but the flags paragraph
+    presented a `false` flag as settling its check outright.
+    In a mixed wake — a `pick:<n>` or `rename:<n>` callback
+    followed by a free typed message, which happens when the
+    owner taps and then types while the worker is busy — the
+    worker first writes route/rename state for the callback
+    and then handles the typed message under the now-stale
+    `false` flag: the message is answered locally instead of
+    forwarded, or a typed rename is taken as chat and the
+    pending record swallows the next message. The paragraph
+    must state the staleness rule in full: scan-time only,
+    the four state writes that invalidate the flags inside
+    the same wake, the callback-before-free-message shape,
+    and the remedy (ignore the flags, use the helper read).
+    """
+
+    def _flags_paragraph(self):
+        with open(PROMPT_PATH, encoding="utf-8") as f:
+            text = f.read()
+        for block in text.split("\n\n"):
+            if "State flags in the payload" in block:
+                return block
+        self.fail("state-flags paragraph not found")
+
+    def test_mixed_wake_staleness_rule(self):
+        para = self._flags_paragraph()
+        self.assertIn(
+            "The flags describe the state at scan time only",
+            para)
+        for writer in ("chat_route_set", "chat_route_clear",
+                       "chat_rename_pending_set",
+                       "chat_rename_pending_clear"):
+            self.assertIn(writer, para,
+                          f"flags paragraph does not name the "
+                          f"invalidating write {writer}")
+        self.assertIn(
+            "a callback entry came before a free message in "
+            "this same wake", para)
+        self.assertIn(
+            "ignore the flags and settle the check with the "
+            "helper read instead", para)
+        self.assertIn("`chat_route_get`", para)
+        self.assertIn("`chat_rename_pending_get`", para)
+
+    def test_flags_paragraph_states_no_overlap_premise(self):
+        # The staleness rule only has to cover this wake's
+        # own writes because no other wake can be writing at
+        # the same time: wakes arrive as turns in this single
+        # chat and a turn does not start until the previous
+        # turn has ended. Round 14 (non-blocking): state that
+        # premise next to the rule instead of leaving the
+        # rule's soundness resting on an unstated platform
+        # behaviour.
+        para = self._flags_paragraph()
+        self.assertIn(
+            "a turn does not start until the previous turn "
+            "has ended", para)
+
+
+class TestCurrentChatLineFlagException(unittest.TestCase):
+    """Round-14 B1'. The Current-chat line (the line /menu
+    and /status print naming the current chat) repeated the
+    pre-B1 unconditional form of the flag rule: a present
+    `false` route_active flag settles the line as "Telegram
+    default" with no helper call. In a mixed wake — a
+    `pick:2` callback followed by a typed /status — the
+    worker first runs chat_route_set for the callback, then
+    answers /status under the scan's now-stale `false` flag
+    and reports the Telegram default while messages already
+    go to the picked chat. Nothing is misrouted (only the
+    report is wrong), but the local unconditional sentence
+    overrides the general rule in the State flags paragraph,
+    so the line must carry the same-wake exception and name
+    the fallback (chat_route_get), exactly like the general
+    rule does.
+    """
+
+    def _current_chat_block(self):
+        with open(PROMPT_PATH, encoding="utf-8") as f:
+            text = f.read()
+        for block in text.split("\n\n"):
+            if "**Current-chat line.**" in block:
+                return block
+        self.fail("Current-chat line block not found")
+
+    def test_current_chat_line_carries_same_wake_exception(self):
+        block = self._current_chat_block()
+        self.assertIn(
+            "when the payload's `route_active` flag is "
+            "present and false, the line says the Telegram "
+            "default with no helper call", block)
+        self.assertIn(
+            "unless the same-wake exception in the State "
+            "flags paragraph applies, in which case run "
+            "`chat_route_get`", block)
+        self.assertIn(
+            "Menu callbacks for status/menu follow the same "
+            "rule", block)
+
+
+class TestForwardingFlagException(unittest.TestCase):
+    """Round-15 B2 (Forwarding). The Forwarding paragraph
+    repeated the pre-B1 unconditional form of the flag rule
+    at its own call site: a present `route_active` flag
+    "settles" whether a route is active, with the helper
+    read only when the flag is absent or true. In a mixed
+    wake — a `pick:2` callback followed by a free message —
+    the worker first runs chat_route_set for the callback,
+    then handles the free message under the scan's now-stale
+    `false` flag and answers it locally instead of
+    forwarding it. The paragraph must carry the same-wake
+    exception at its own sentence and name the fallback
+    (chat_route_get), exactly like the State flags paragraph
+    and the Current-chat line do, so no literal reader can
+    miss it.
+    """
+
+    def _forwarding_block(self):
+        with open(PROMPT_PATH, encoding="utf-8") as f:
+            text = f.read()
+        for block in text.split("\n\n"):
+            if block.startswith("**Forwarding.**"):
+                return block
+        self.fail("Forwarding block not found")
+
+    def test_forwarding_carries_same_wake_exception(self):
+        block = self._forwarding_block()
+        self.assertIn(
+            "settle whether a route is active — the "
+            "payload's `route_active` flag when present, "
+            "otherwise `chat_route_get`", block)
+        self.assertIn(
+            "unless the same-wake exception in the State "
+            "flags paragraph applies, in which case run "
+            "`chat_route_get`", block)
+        self.assertIn(
+            "No route → handle the message here exactly as "
+            "today", block)
+
+
+class TestRenameFlagException(unittest.TestCase):
+    """Round-15 B2 (Rename). The Rename paragraph repeated
+    the pre-B1 unconditional form of the flag rule at its
+    own call site: a present `rename_pending` flag
+    "settles" whether a rename is pending, with the helper
+    read only when the flag is absent or true. In a mixed
+    wake — a `rename:<n>` callback followed by a typed name
+    — the worker first runs chat_rename_pending_set for the
+    callback, then handles the typed name under the scan's
+    now-stale `false` flag: the name is taken as small talk
+    while the pending record swallows the owner's following
+    message. The paragraph must carry the same-wake
+    exception at its own sentence and name the fallback
+    (chat_rename_pending_get), exactly like the State flags
+    paragraph and the Current-chat line do, so no literal
+    reader can miss it.
+    """
+
+    def _rename_block(self):
+        with open(PROMPT_PATH, encoding="utf-8") as f:
+            text = f.read()
+        for block in text.split("\n\n"):
+            if block.startswith("**Rename.**"):
+                return block
+        self.fail("Rename block not found")
+
+    def test_rename_carries_same_wake_exception(self):
+        block = self._rename_block()
+        self.assertIn(
+            "settle whether a rename is pending — the "
+            "payload's `rename_pending` flag when present, "
+            "otherwise `chat_rename_pending_get`", block)
+        self.assertIn(
+            "unless the same-wake exception in the State "
+            "flags paragraph applies, in which case run "
+            "`chat_rename_pending_get`", block)
+        self.assertIn(
+            "a free typed message IS the proposed name", block)
 
 
 if __name__ == "__main__":

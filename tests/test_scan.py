@@ -1171,5 +1171,67 @@ class TestSettingsAndFastLane(ScanTestCase):
             self.assertNotIn("fast_lane", entry)
 
 
+class TestPayloadStateFlags(ScanTestCase):
+    """Diet batch: the wake payload carries route_active /
+    rename_pending, computed by the scan from the same state
+    files its fast-lane decision already reads, so the worker
+    can trust the flags for its turn-start checks instead of
+    re-reading the files (worker-prompt flags rule)."""
+
+    def test_flags_false_without_route_or_rename(self):
+        self._append(_msg(1))
+        payload = self._scan()
+        self.assertEqual(payload["route_active"], False)
+        self.assertEqual(payload["rename_pending"], False)
+
+    def test_flags_present_on_an_empty_wake(self):
+        payload = self._scan()
+        self.assertEqual(payload["route_active"], False)
+        self.assertEqual(payload["rename_pending"], False)
+
+    def test_route_flag_true_and_no_fast_lane(self):
+        import bridge_common as bc
+        bc.route_set(self.tmp.name, "test-chat-1", "Study chat")
+        self._append(_msg(1))
+        payload = self._scan()
+        self.assertEqual(payload["route_active"], True)
+        self.assertEqual(payload["rename_pending"], False)
+        self.assertNotIn("fast_lane", payload["new_messages"][0])
+
+    def test_rename_flag_true_and_no_fast_lane(self):
+        import bridge_common as bc
+        bc.rename_pending_set(self.tmp.name, "test-chat-1",
+                              "Study chat")
+        self._append(_msg(1))
+        payload = self._scan()
+        self.assertEqual(payload["rename_pending"], True)
+        self.assertEqual(payload["route_active"], False)
+        self.assertNotIn("fast_lane", payload["new_messages"][0])
+
+    def test_mixed_wake_flags_are_scan_time_state(self):
+        # Round-13 B1, scan half: a callback followed by a
+        # typed message in one wake (the owner tapped pick: /
+        # rename: and then typed while the worker was busy).
+        # The scan computes the flags once, from the state as
+        # it stands BEFORE the wake is handled, so they ride
+        # the payload as pre-wake values and the wake is never
+        # slim-stamped — the worker's own route/rename write
+        # for the callback can land before the typed message
+        # is handled, which is exactly why the worker prompts
+        # carry the flag-staleness rule (the flags describe
+        # the state at scan time only).
+        self._append(_callback(1), _msg(2))
+        payload = self._scan()
+        self.assertEqual(payload["route_active"], False)
+        self.assertEqual(payload["rename_pending"], False)
+        self.assertEqual(len(payload["new_messages"]), 2)
+        self.assertEqual(payload["new_messages"][0]["kind"],
+                         "callback")
+        self.assertEqual(payload["new_messages"][1]["text"],
+                         "hello 2")
+        for entry in payload["new_messages"]:
+            self.assertNotIn("fast_lane", entry)
+
+
 if __name__ == "__main__":
     unittest.main()

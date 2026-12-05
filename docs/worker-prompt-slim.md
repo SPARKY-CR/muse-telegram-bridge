@@ -33,7 +33,8 @@ bridge directory.
    that entry handled. Then run
    `telegram.py mark_handled <chat_id>:<message_id>` for EVERY earlier
    entry (this stops their draft animators). With a single entry,
-   `reply` alone closes the turn.
+   `reply` alone closes the turn. Never leave a draft unfinalized:
+   every entry ends this turn finalized by `reply` or marked handled.
 4. If `reply` reports `ok: false`, the answer was not delivered but the
    entry is already handled — do NOT retry; the failure is logged. If
    `reply` reports the turn was stopped (`/stop`), that is final.
@@ -77,4 +78,19 @@ answer, `mark_handled` for every remaining entry).
 - Locked mode changes nothing here: the fast lane never writes, so a
   locked wake is answered the same way. Never change settings from
   this prompt.
+- The wake payload carries `route_active` and `rename_pending`
+  flags. They describe the state at scan time only. On a slim
+  wake both are always false — that follows from
+  the scan's own eligibility check: it never stamps a wake
+  slim while a route is active or a rename is pending. A slim
+  wake holds no callback entries and
+  never writes route or rename state, so the flags
+  cannot go stale here and there is nothing to check.
+  That rests on wakes never overlapping in this chat:
+  each wake arrives as a turn here, and a turn
+  does not start until the previous turn has ended,
+  so no earlier wake is still running — or writing
+  state — while this one acts.
+  Anything that would change that state escalates to the
+  full prompt first.
 - Send nothing to the main chat; routine replies stay on Telegram.

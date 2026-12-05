@@ -7,6 +7,81 @@ more users.
 
 ## [Unreleased]
 
+### Fixed
+- **Mixed-wake flag staleness (round-13 review, B1).** The
+  wake payload's `route_active` / `rename_pending` flags are
+  values read once at scan time, but the worker prompts
+  presented a `false` flag as settling its turn-start check
+  outright. In a mixed wake — a `pick:<n>` or `rename:<n>`
+  callback followed by a free typed message in the same wake,
+  which happens when the owner taps and then types while the
+  worker is busy — the worker's own `chat_route_set` or
+  `chat_rename_pending_set` write lands before the typed
+  message is handled, and the stale `false` flag then
+  misroutes it: the message is answered locally instead of
+  forwarded, or a typed new name is taken as chat and the
+  pending record swallows the following message. Both worker
+  prompts now state the rule explicitly: the flags describe
+  the state at scan time only, and after any of
+  `chat_route_set`, `chat_route_clear`,
+  `chat_rename_pending_set` or `chat_rename_pending_clear`
+  earlier in the same wake — or when a callback entry came
+  before a free message in the same wake — the flags are
+  ignored and the helper reads settle the check. The slim
+  prompt's note now also says why both flags are always
+  false on a slim wake (the scan's own eligibility check
+  never stamps such a wake slim) and why they cannot go
+  stale there. Pinned by prompt anchors, a mixed-wake test
+  at prompt and scan level, and one mutation entry per
+  prompt.
+- **Current-chat line kept the unconditional flag rule
+  (round-14 review, B1′).** The line `/menu` and `/status`
+  print naming the current chat still said a present
+  `false` `route_active` flag settles it as the Telegram
+  default with no helper call, with no same-wake exception:
+  in a mixed wake (`pick:2` callback, then a typed
+  `/status`) the worker set the route for the callback and
+  then reported "Telegram default" while messages already
+  went to the picked chat. Only the report was wrong —
+  nothing was misrouted — but the local unconditional
+  sentence overrode the general rule. The line now carries
+  the same exception: unless the same-wake exception in
+  the State flags paragraph applies, in which case
+  `chat_route_get` settles it. Both flag rules also now
+  state the no-overlap premise they rest on (wakes arrive
+  as turns in the single worker chat, and a turn does not
+  start until the previous turn has ended). Pinned by
+  prompt anchors and one mutation entry per statement.
+- **Forwarding and Rename kept the unconditional flag rule
+  (round-15 review, B2).** The same bug class as B1/B1′ at
+  the two remaining call sites: the Forwarding paragraph
+  said the payload's `route_active` flag settles whether a
+  route is active, and the Rename paragraph said the
+  payload's `rename_pending` flag settles whether a rename
+  is pending — with no same-wake exception. In a mixed wake
+  (a `pick:2` callback followed by a free message, or a
+  `rename:<n>` callback followed by a typed name) the
+  worker's own `chat_route_set` or
+  `chat_rename_pending_set` write lands before the free
+  message is handled, and the stale `false` flag then
+  misroutes it: the message is answered locally instead of
+  forwarded, or the typed name is taken as small talk while
+  the pending rename record swallows a later message. Both
+  sentences now carry the same-wake exception explicitly —
+  unless the same-wake exception in the State flags
+  paragraph applies, in which case the matching helper
+  read settles the check. Pinned by prompt anchors and one
+  mutation entry per sentence.
+
+### Notes
+- **`docs/hook-prompt.md` is a reference text only.** No
+  install or update path applies it automatically: neither
+  `setup.sh` nor `update.sh` reads it. When setting up or
+  updating a bridge, the hook's prompt text must be applied
+  to the live hook definition by hand (with the placeholders
+  substituted); otherwise the running hook keeps whatever
+  prompt it already has.
+
 ## [0.3.0] — 2026-12-04 (beta)
 
 ### Added

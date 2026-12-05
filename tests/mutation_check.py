@@ -1980,6 +1980,121 @@ MUTATIONS = [
      "            if True:  # age check removed\n"
      "                continue",
      "test_chat_access.TestForwards.test_expire_stale"),
+    # Diet batch: the wake payload's state flags are the
+    # worker's turn-start route/rename evidence — dropping
+    # either flag line must turn its flag test red.
+    ("DIET: the payload carries the route_active flag",
+     "poller/scan_inbox.py",
+     "               \"route_active\": _route_active,\n",
+     "               \"route_active\": False,\n",
+     "test_scan.TestPayloadStateFlags."
+     "test_route_flag_true_and_no_fast_lane"),
+    ("DIET: the payload carries the rename_pending flag",
+     "poller/scan_inbox.py",
+     "               \"rename_pending\": _rename_pending}",
+     "               \"rename_pending\": False}",
+     "test_scan.TestPayloadStateFlags."
+     "test_rename_flag_true_and_no_fast_lane"),
+    # Round-13 B1: the flags are scan-time values; dropping
+    # the staleness rule from either prompt must turn its
+    # mixed-wake test red.
+    ("R13-B1: the full prompt's flag-staleness rule",
+     "docs/worker-prompt.md",
+     "The flags describe the state at scan time only: if you "
+     "ran `chat_route_set`, `chat_route_clear`, "
+     "`chat_rename_pending_set` or "
+     "`chat_rename_pending_clear` earlier in this same wake, "
+     "or a callback entry came before a free message in this "
+     "same wake, ignore the flags and settle the check with "
+     "the helper read instead (`chat_route_get` / "
+     "`chat_rename_pending_get`).",
+     "The flags describe the state at scan time.",
+     "test_prompt_anchors.TestMixedWakeFlagStaleness."
+     "test_mixed_wake_staleness_rule"),
+    ("R13-B1: the slim prompt's flag-staleness note",
+     "docs/worker-prompt-slim.md",
+     "  flags. They describe the state at scan time only. "
+     "On a slim\n"
+     "  wake both are always false — that follows from\n"
+     "  the scan's own eligibility check: it never stamps "
+     "a wake",
+     "  flags; on a slim wake both are always false, so "
+     "there\n"
+     "  is nothing to check here.",
+     "test_slim_prompt.TestSlimPrompt."
+     "test_slim_flags_staleness_note"),
+    # Round-14 B1': the Current-chat line kept the
+    # unconditional form of the flag rule; dropping its
+    # same-wake exception must turn the B1' test red.
+    ("R14-B1': the Current-chat line's same-wake exception",
+     "docs/worker-prompt.md",
+     "the line says the Telegram default with no helper "
+     "call, unless the same-wake exception in the State "
+     "flags paragraph applies, in which case run "
+     "`chat_route_get`; otherwise run `chat_route_get` "
+     "first",
+     "the line says the Telegram default with no helper "
+     "call; otherwise run `chat_route_get` first",
+     "test_prompt_anchors.TestCurrentChatLineFlagException."
+     "test_current_chat_line_carries_same_wake_exception"),
+    # Round-15 B2: the Forwarding and Rename paragraphs
+    # kept the unconditional form of the flag rule at their
+    # own call sites; dropping either same-wake exception
+    # must turn its B2 test red.
+    ("R15-B2: the Forwarding paragraph's same-wake exception",
+     "docs/worker-prompt.md",
+     "settle whether a route is active — the payload's "
+     "`route_active` flag when present, otherwise "
+     "`chat_route_get`, unless the same-wake exception in "
+     "the State flags paragraph applies, in which case run "
+     "`chat_route_get` — and when a route is active run "
+     "`chat_route_get` for its target.",
+     "settle whether a route is active — the payload's "
+     "`route_active` flag when present, otherwise "
+     "`chat_route_get` — and when a route is active run "
+     "`chat_route_get` for its target.",
+     "test_prompt_anchors.TestForwardingFlagException."
+     "test_forwarding_carries_same_wake_exception"),
+    ("R15-B2: the Rename paragraph's same-wake exception",
+     "docs/worker-prompt.md",
+     "settle whether a rename is pending — the payload's "
+     "`rename_pending` flag when present, otherwise "
+     "`chat_rename_pending_get`, unless the same-wake "
+     "exception in the State flags paragraph applies, in "
+     "which case run `chat_rename_pending_get` — and when "
+     "one is pending run `chat_rename_pending_get` for its "
+     "details",
+     "settle whether a rename is pending — the payload's "
+     "`rename_pending` flag when present, otherwise "
+     "`chat_rename_pending_get` — and when one is pending "
+     "run `chat_rename_pending_get` for its details",
+     "test_prompt_anchors.TestRenameFlagException."
+     "test_rename_carries_same_wake_exception"),
+    # Round 14 (non-blocking): the no-overlap premise is
+    # stated next to both flag rules; dropping either
+    # statement must turn its test red.
+    ("R14: the full prompt's no-overlap premise",
+     "docs/worker-prompt.md",
+     " That same-wake focus assumes no other wake is "
+     "running alongside this one, which holds because "
+     "wakes arrive as turns in this single chat and a turn "
+     "does not start until the previous turn has ended — "
+     "so the writes named above are the only ones that "
+     "can land inside this wake.",
+     "",
+     "test_prompt_anchors.TestMixedWakeFlagStaleness."
+     "test_flags_paragraph_states_no_overlap_premise"),
+    ("R14: the slim note's no-overlap premise",
+     "docs/worker-prompt-slim.md",
+     "  That rests on wakes never overlapping in this "
+     "chat:\n"
+     "  each wake arrives as a turn here, and a turn\n"
+     "  does not start until the previous turn has ended,\n"
+     "  so no earlier wake is still running — or writing\n"
+     "  state — while this one acts.\n",
+     "",
+     "test_slim_prompt.TestSlimPrompt."
+     "test_slim_flags_staleness_note"),
 ]
 
 

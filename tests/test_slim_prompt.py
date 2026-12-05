@@ -44,6 +44,28 @@ ANCHORS = [
     # Relaying a report authored elsewhere is never fast-lane
     # work: it escalates to the full prompt's relay rule.
     "authored elsewhere",
+    # Diet batch: the payload state flags ride every wake;
+    # on a slim wake both are always false, and the slim
+    # prompt says so instead of checking anything.
+    "route_active",
+    "rename_pending",
+    # Round-13 B1: the slim flags note must say WHY both are
+    # always false (the scan's own eligibility check, not a
+    # coincidence) and that the flags are scan-time values
+    # which cannot go stale inside a slim wake — so nobody
+    # later adds a defensive check here, and the slim text
+    # carries the same scan-time rule as the full prompt.
+    "state at scan time only",
+    "the scan's own eligibility check",
+    "cannot go stale here",
+    # Round 14 (non-blocking): the "cannot go stale" claim
+    # also rests on no earlier wake still running alongside
+    # this one — wakes arrive as turns in this single chat
+    # and a turn does not start until the previous turn has
+    # ended. The note states that premise instead of
+    # asserting the conclusion absolutely.
+    "wakes never overlapping in this chat",
+    "does not start until the previous turn has ended",
 ]
 
 
@@ -68,6 +90,35 @@ class TestSlimPrompt(unittest.TestCase):
         for anchor in ANCHORS:
             self.assertIn(anchor, text,
                           f"slim prompt lost anchor: {anchor!r}")
+
+    def test_slim_flags_staleness_note(self):
+        # Round-13 B1, slim half: the flags bullet must state
+        # the scan-time nature of the flags, derive "both are
+        # always false" from the scan's eligibility check (so
+        # the fact is pinned to its cause), and say why the
+        # flags cannot go stale inside a slim wake — no
+        # callback entries ride a slim wake and the slim
+        # sequence never writes route or rename state.
+        text = self._text()
+        start = text.index("The wake payload carries")
+        end = text.find("\n- ", start)
+        bullet = text[start:] if end == -1 else text[start:end]
+        self.assertIn("state at scan time only", bullet)
+        self.assertIn("the scan's own eligibility check",
+                      bullet)
+        self.assertIn("no callback entries", bullet)
+        self.assertIn("never writes route or rename state",
+                      bullet)
+        self.assertIn("cannot go stale here", bullet)
+        # Round 14 (non-blocking): the bullet must also state
+        # the no-overlap premise the claim rests on — wakes
+        # queue as turns in this one chat, so no earlier wake
+        # is still running (and writing) while this one acts.
+        self.assertIn("wakes never overlapping in this chat",
+                      bullet)
+        self.assertIn(
+            "does not start until the previous turn has "
+            "ended", bullet)
 
 
 if __name__ == "__main__":

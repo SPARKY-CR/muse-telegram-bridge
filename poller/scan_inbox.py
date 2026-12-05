@@ -82,9 +82,14 @@ Usage:
 Prints one JSON object to stdout:
   {"new_messages": [...], "max_update_id": N, "seen": S,
    "pending": P, "dropped": [...], "warnings": [...],
-   "locked": bool, "mode": str}
+   "locked": bool, "mode": str, "route_active": bool,
+   "rename_pending": bool}
 Every delivered entry also carries "locked"/"mode" (the
-effective settings, so the worker needs no settings_get), a
+effective settings, so the worker needs no settings_get), and
+the payload carries "route_active"/"rename_pending" (the scan
+read the same chat-access state files for its own fast-lane
+decision, so the worker needs no route_get/rename_pending_get
+just to learn whether either is on), a
 typed private entry always carries "thinking_draft_id" (equal
 to its message_id by construction), and a wake whose entries
 are ALL plain typed private messages in one chat whose drafts
@@ -1197,7 +1202,14 @@ def scan(inbox_path, seen_path, pending_path, handled_path, chat_id,
                "dropped": dropped,
                "warnings": warnings,
                "locked": locked,
-               "mode": mode}
+               "mode": mode,
+               # Wake-level state flags, computed from the
+               # same reads the fast-lane decision above made:
+               # the worker trusts these for its turn-start
+               # route/rename checks instead of re-reading the
+               # state files (worker-prompt flags rule).
+               "route_active": _route_active,
+               "rename_pending": _rename_pending}
     return payload, warnings
 
 
