@@ -428,10 +428,22 @@ class TestCapWordingConsistency(unittest.TestCase):
     everywhere — "aggregate" must not survive in the code,
     the worker prompt or the changelog."""
 
+    def _prompt_files(self):
+        # Round 17: the worker prompt is split into a core
+        # file plus section files; the wording rules cover
+        # all of them.
+        rels = ["docs/worker-prompt.md"]
+        sections = os.path.join(REPO, "docs", "worker-sections")
+        if os.path.isdir(sections):
+            rels += ["docs/worker-sections/" + name
+                     for name in sorted(os.listdir(sections))
+                     if name.endswith(".md")]
+        return rels
+
     def test_no_aggregate_wording_left(self):
         for rel in ("bin/telegram.py", "poller/bridge_common.py",
                     "poller/scan_inbox.py", "poller/poller.py",
-                    "docs/worker-prompt.md", "CHANGELOG.md"):
+                    "CHANGELOG.md", *self._prompt_files()):
             with open(os.path.join(REPO, rel),
                       encoding="utf-8") as f:
                 # Round-5 review S-7: case-insensitive — the
@@ -444,9 +456,12 @@ class TestCapWordingConsistency(unittest.TestCase):
                   encoding="utf-8") as f:
             text = f.read()
         self.assertIn("per-group cap", text)
-        with open(os.path.join(REPO, "docs", "worker-prompt.md"),
-                  encoding="utf-8") as f:
-            self.assertIn("per-group cap", f.read())
+        prompt_text = ""
+        for rel in self._prompt_files():
+            with open(os.path.join(REPO, rel),
+                      encoding="utf-8") as f:
+                prompt_text += f.read()
+        self.assertIn("per-group cap", prompt_text)
 
 
 if __name__ == "__main__":

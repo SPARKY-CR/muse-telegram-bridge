@@ -66,7 +66,7 @@ Telegram ──getUpdates──► poller.py ──append──► inbox.jsonl
 - **poller.py** long-polls Telegram forever (no agent turns, no tokens). It claims each update, writes it to the inbox, fires the 👀 reaction and the thinking draft, and starts a typing keeper + stuck watchdog for your messages.
 - **hook-script.sh** runs every 5 seconds, wakes a Muse agent only when a new message from you exists, and restarts the poller if it died or hung.
 - **telegram.py** is the Bot API helper (send, rich send/draft, photo, download, edit, react, inline keyboards, callbacks, settings, confirmations).
-- The **worker agent** (prompt in `docs/worker-prompt.md`) reads the message, does the work, and replies on Telegram.
+- The **worker agent** (prompt in `docs/worker-prompt.md`) reads the message, does the work, and replies on Telegram. That file is the always-read core of a split prompt: topic-specific rules live in `docs/worker-sections/` and are read on demand, exactly when the core's section index says the current wake needs them.
 
 No webhook, no public server, no tunnel needed — the poller only makes outbound HTTPS calls to `api.telegram.org`.
 
@@ -253,7 +253,8 @@ poller/fast_lane.py        Optional bridge-side fast lane (provider answers at c
 poller/typing_keeper.py    Keeps "typing..." alive until a reply lands
 poller/stuck_watchdog.py   Hints in chat if a reply stalls
 poller/hook-script.sh      Muse hook: wakes the agent, supervises the poller
-docs/worker-prompt.md      Instruction template for the Muse worker agent
+docs/worker-prompt.md      Instruction template for the Muse worker agent (core)
+docs/worker-sections/      On-demand worker prompt sections, read via the core's index
 docs/connector-setup.md    How the custom.telegram connection is registered
 config.example.json        Example config.json (chat_id, language)
 locales/                   Fixed bot strings per language (fa.json, en.json, ...)

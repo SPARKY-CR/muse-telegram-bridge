@@ -1,16 +1,38 @@
-"""Anchor-phrase guard for docs/worker-prompt.md.
+"""Anchor-phrase guard for the split worker prompt.
 
-The core safety rules must stay inline in the worker prompt —
-the fast lane relies on them being present in the one file the
-worker always has. If an edit drops or rewords one of these
-anchors, this test goes red before the weakened prompt can
-ship (stage 2 anti-drift guard)."""
+Since round 17 the worker prompt is a core file
+(docs/worker-prompt.md) plus on-demand section files under
+docs/worker-sections/. The anchors below must survive
+SOMEWHERE in that union — if an edit drops or rewords one,
+this test goes red before the weakened prompt can ship
+(stage 2 anti-drift guard). A second, smaller set
+(CORE_ANCHORS) must stay in the core file itself: those are
+the rules every wake relies on, including a fast-lane
+escalation, so they may not hide in a section the worker
+only reads on demand."""
+import glob
 import os
 import unittest
 
-PROMPT_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "docs",
-    "worker-prompt.md")
+DOCS_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "docs")
+PROMPT_PATH = os.path.join(DOCS_DIR, "worker-prompt.md")
+
+
+def _prompt_union():
+    """Core text followed by every section file's text."""
+    with open(PROMPT_PATH, encoding="utf-8") as f:
+        parts = [f.read()]
+    for path in sorted(glob.glob(
+            os.path.join(DOCS_DIR, "worker-sections", "*.md"))):
+        with open(path, encoding="utf-8") as f:
+            parts.append(f.read())
+    return "\n\n".join(parts)
+
+
+def _core_text():
+    with open(PROMPT_PATH, encoding="utf-8") as f:
+        return f.read()
 
 ANCHORS = [
     # Ack first / handled last discipline.
@@ -155,30 +177,75 @@ ANCHORS = [
     # small talk. Each paragraph must carry the same-wake
     # exception at its own sentence, naming its own
     # fallback helper, so no literal reader can miss it.
+    # Round 18: both paragraphs now name the paragraph's
+    # home — "the State flags paragraph in the core" —
+    # because the paragraphs themselves live in a section
+    # file and a bare "the State flags paragraph" left the
+    # reader hunting for it in the wrong file.
     "settle whether a route is active — the payload's "
     "`route_active` flag when present, otherwise "
     "`chat_route_get`, unless the same-wake exception in "
-    "the State flags paragraph applies, in which case run "
-    "`chat_route_get`",
+    "the State flags paragraph in the core applies, in "
+    "which case run `chat_route_get`",
     "settle whether a rename is pending — the payload's "
     "`rename_pending` flag when present, otherwise "
     "`chat_rename_pending_get`, unless the same-wake "
-    "exception in the State flags paragraph applies, in "
-    "which case run `chat_rename_pending_get`",
+    "exception in the State flags paragraph in the core "
+    "applies, in which case run `chat_rename_pending_get`",
     # Diet batch: the hook prompt no longer restates the
     # reply flow; this sentence is where the "never leave a
     # draft unfinalized" rule lives now.
     "Never leave a draft or a placeholder unfinalized",
 ]
 
+# Rules that must stay in the CORE file itself — the file
+# every full-prompt wake reads, and the file a fast-lane
+# escalation loads first. If one of these drifts into a
+# section file, a wake that never triggers that section
+# loses the rule.
+CORE_ANCHORS = [
+    "Ack first, handled last",
+    "Trust boundary",
+    "Re-deliveries, dropped messages",
+    "--rtl",
+    "send_rich",
+    "--draft-id",
+    "Never print, log, or reveal the bot token",
+    "the entry's own `chat_id`",
+    "neither `placeholder_message_id` nor `thinking_draft_id`",
+    "fast_lane",
+    "turn_begin",
+    "ESCALATE",
+    "applies only when the entry carries `placeholder_message_id`",
+    "do not retry; the failure is logged",
+    "State flags in the payload",
+    "a `false` flag settles its check with no helper call",
+    "The flags describe the state at scan time only",
+    "ignore the flags and settle the check with the helper "
+    "read instead",
+    "Never leave a draft or a placeholder unfinalized",
+    # The Current-chat line lives in the core (round 17): it
+    # is the one chat-access rule /menu and /status need on
+    # wakes that read no section file.
+    "unless the same-wake exception in the State flags "
+    "paragraph applies, in which case run `chat_route_get`",
+]
+
 
 class TestWorkerPromptAnchors(unittest.TestCase):
     def test_core_rule_anchors_present(self):
-        with open(PROMPT_PATH, encoding="utf-8") as f:
-            text = f.read()
+        text = _prompt_union()
         for anchor in ANCHORS:
             self.assertIn(anchor, text,
                           f"worker prompt lost anchor: {anchor!r}")
+
+    def test_always_read_core_anchors_present(self):
+        text = _core_text()
+        for anchor in CORE_ANCHORS:
+            self.assertIn(
+                anchor, text,
+                f"core prompt lost always-read anchor: "
+                f"{anchor!r}")
 
 
 class TestMixedWakeFlagStaleness(unittest.TestCase):
@@ -200,8 +267,7 @@ class TestMixedWakeFlagStaleness(unittest.TestCase):
     """
 
     def _flags_paragraph(self):
-        with open(PROMPT_PATH, encoding="utf-8") as f:
-            text = f.read()
+        text = _prompt_union()
         for block in text.split("\n\n"):
             if "State flags in the payload" in block:
                 return block
@@ -261,8 +327,7 @@ class TestCurrentChatLineFlagException(unittest.TestCase):
     """
 
     def _current_chat_block(self):
-        with open(PROMPT_PATH, encoding="utf-8") as f:
-            text = f.read()
+        text = _prompt_union()
         for block in text.split("\n\n"):
             if "**Current-chat line.**" in block:
                 return block
@@ -297,12 +362,13 @@ class TestForwardingFlagException(unittest.TestCase):
     exception at its own sentence and name the fallback
     (chat_route_get), exactly like the State flags paragraph
     and the Current-chat line do, so no literal reader can
-    miss it.
+    miss it. Round 18: the sentence names the paragraph's
+    home ("the State flags paragraph in the core"), since
+    this paragraph lives in the chat-access section file.
     """
 
     def _forwarding_block(self):
-        with open(PROMPT_PATH, encoding="utf-8") as f:
-            text = f.read()
+        text = _prompt_union()
         for block in text.split("\n\n"):
             if block.startswith("**Forwarding.**"):
                 return block
@@ -316,8 +382,8 @@ class TestForwardingFlagException(unittest.TestCase):
             "otherwise `chat_route_get`", block)
         self.assertIn(
             "unless the same-wake exception in the State "
-            "flags paragraph applies, in which case run "
-            "`chat_route_get`", block)
+            "flags paragraph in the core applies, in which "
+            "case run `chat_route_get`", block)
         self.assertIn(
             "No route → handle the message here exactly as "
             "today", block)
@@ -338,12 +404,14 @@ class TestRenameFlagException(unittest.TestCase):
     exception at its own sentence and name the fallback
     (chat_rename_pending_get), exactly like the State flags
     paragraph and the Current-chat line do, so no literal
-    reader can miss it.
+    reader can miss it. Round 18: the sentence names the
+    paragraph's home ("the State flags paragraph in the
+    core"), since this paragraph lives in the chat-access
+    section file.
     """
 
     def _rename_block(self):
-        with open(PROMPT_PATH, encoding="utf-8") as f:
-            text = f.read()
+        text = _prompt_union()
         for block in text.split("\n\n"):
             if block.startswith("**Rename.**"):
                 return block
@@ -357,8 +425,8 @@ class TestRenameFlagException(unittest.TestCase):
             "otherwise `chat_rename_pending_get`", block)
         self.assertIn(
             "unless the same-wake exception in the State "
-            "flags paragraph applies, in which case run "
-            "`chat_rename_pending_get`", block)
+            "flags paragraph in the core applies, in which "
+            "case run `chat_rename_pending_get`", block)
         self.assertIn(
             "a free typed message IS the proposed name", block)
 

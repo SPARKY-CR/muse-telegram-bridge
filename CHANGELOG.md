@@ -7,7 +7,73 @@ more users.
 
 ## [Unreleased]
 
+### Changed
+- **Worker prompt split into a core plus on-demand sections
+  (round 17).** `docs/worker-prompt.md` was one 52,943-byte
+  file the worker read in full on every wake. It is now an
+  18,063-byte core holding only what every wake needs (the
+  payload shape, ack/handled discipline, the fast-lane and
+  settings rules, the payload state-flags rule, the trust
+  boundary, the reply flow, the command gate table, the
+  Current-chat line, normal-message handling) plus a section
+  index, and seven section files under
+  `docs/worker-sections/` (chat-access, commands,
+  confirmations, approvals, files-and-albums, media,
+  formatting) that the worker reads in full only when the
+  index's trigger for that file matches the current wake.
+  No rule was dropped or reworded: every paragraph of the
+  old file survives verbatim in the core or in exactly one
+  section (eleven cross-reference pointers were re-aimed at
+  the new homes, e.g. "the sections below" now names the
+  chat-access section file), and the same-wake exception
+  wording is intact at all three flag call sites — the
+  State flags paragraph and the Current-chat line in the
+  core, Forwarding and Rename in the chat-access section.
+  Pinned by the prompt anchors (now checked against the
+  core-plus-sections union, with an always-read subset
+  checked against the core alone), new split tests (index
+  completeness in both directions, per-file size caps, the
+  core's size against the pre-split monolith), and two new
+  mutation entries.
+
 ### Fixed
+- **Split-prompt reachability gaps (round-17 review,
+  B1–B4).** The round-17 split was faithful, but four
+  wakes could not reach the section holding the rule they
+  needed. (B1) A wake whose only signal was
+  `rename_pending: true` never triggered the chat-access
+  section: the core's index now names "`rename_pending`
+  flag is true or absent" in the chat-access trigger, and
+  the State flags paragraph says a `true` flag means read
+  the chat-access section file. (B2) The minimal execution
+  turn after `confirm_begin` did not know which section
+  owns the action in the returned payload: the
+  confirmations trigger now says to also read the owning
+  section — commands for `note`, `progress`, `done`,
+  `cancelreminder` and `remind`; chat-access for
+  `chat_rename`. (B3) No trigger covered a returned
+  handoff from a routed chat or a forwards-watcher cycle;
+  both are now in the chat-access trigger. (B4) The
+  escape-before-embedding rule applies to every send but
+  lived only in the formatting section: the sentence now
+  sits in the core ("Escape before you embed"), the
+  formatting section keeps a pointer, and media.md names
+  `--strip-urls` for photo, document and transcript
+  replies. Smaller trigger/pointer fixes from the same
+  review: the formatting trigger names `/chat`, `/search`
+  and `/chats` entries; the commands trigger covers
+  pagination (`ui:<id>:next`) and quiz-reveal
+  (`ui:<id>:reveal`) callbacks; the `/chats` bullet in
+  commands.md carries `--strip-urls`; Forwarding and
+  Rename in chat-access.md point at "the State flags
+  paragraph in the core". One deliberate doc-accuracy
+  fix, not a behaviour change: the confirm-set list in
+  confirmations.md now includes `remind`, matching the
+  helper's `CONFIRM_COMMANDS`, which has always gated
+  `/remind` through the confirm flow. All new triggers
+  are pinned by split tests with anchors and mutation
+  entries; the core is 19,015 bytes (caps: under 20,000
+  and under 40% of the pre-split 52,943).
 - **Mixed-wake flag staleness (round-13 review, B1).** The
   wake payload's `route_active` / `rename_pending` flags are
   values read once at scan time, but the worker prompts

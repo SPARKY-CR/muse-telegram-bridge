@@ -809,7 +809,7 @@ MUTATIONS = [
      "test_album_round4.TestCapWordingConsistency."
      "test_no_aggregate_wording_left"),
     ("approvals N7: the stored-payload comparison rule is in the prompt",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/confirmations.md",
      " The returned payload is the stored payload: the helper may have added keys of its own "
      "(`sensitive`, `source_turn_class`, and on a second step `confirm_step`), so never compare it for "
      "equality against the payload you originally sent — if you must check it, compare only the payload "
@@ -818,13 +818,13 @@ MUTATIONS = [
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
     ("approvals B2-residual: the no-command default is in the prompt",
-     "docs/worker-prompt.md",
-     "a payload without `\"command\"` is treated as sensitive (two-step) by default, and a payload naming a command outside the confirm set (note, progress, done, cancelreminder) is refused outright.",
+     "docs/worker-sections/confirmations.md",
+     "a payload without `\"command\"` is treated as sensitive (two-step) by default, and a payload naming a command outside the confirm set (note, progress, done, cancelreminder, remind) is refused outright.",
      "",
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
     ("approvals suggestion 3: the needs_reconcile retry is in the prompt",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/approvals.md",
      "A resolved item flagged `needs_reconcile: true` in `mirror_list` still shows the wrong text: re-run `mirror_resolve` with its stored status to retry the edit; the helper clears the flag once the message matches, or gives up with `reconcile_abandoned: true` when the message is gone for good — either way the flag is gone. Nothing stored afterwards tells the two apart: `mirror_list` shows only the stored decision status, and the one-time `reconcile_abandoned: true` in that `mirror_resolve` call's own result — the only sign the message was given up on — is not stored anywhere. A message that still exists but is too old to edit keeps its stale 'pending' text after giving up; the real outcome lives in `mirror_list` only.",
      "",
      "test_prompt_anchors.TestWorkerPromptAnchors."
@@ -1442,7 +1442,7 @@ MUTATIONS = [
      "test_stop.TestDeliveryHonoursStop."
      "test_stop_notice_sent_as_html"),
     ("rich: the relay rule stays in the worker prompt",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/formatting.md",
      "never send a relayed report as plain text",
      "a relayed report may go out as plain text",
      "test_prompt_anchors.TestWorkerPromptAnchors."
@@ -1833,7 +1833,7 @@ MUTATIONS = [
      "test_telegram.TestFastLaneHelpers."
      "test_reply_fallback_keeps_rich_send_flags"),
     ("round-6 S1: the prompt names the known plain-text fallbacks",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/formatting.md",
      "The helper itself has known plain-text fallbacks",
      "The helper itself has no plain-text fallbacks",
      "test_prompt_anchors.TestWorkerPromptAnchors."
@@ -1849,14 +1849,14 @@ MUTATIONS = [
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
     ("round-6 S2: the /start welcome is sent rich",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/commands.md",
      "`/start`: short welcome only, sent rich like every other "
      "bot message.",
      "`/start`: short plain welcome only.",
      "test_prompt_anchors.TestWorkerPromptAnchors."
      "test_core_rule_anchors_present"),
     ("round-6 S3: approvals_format goes out via the HTML send",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/formatting.md",
      "so always send `approvals_format` output with "
      "`send --parse-mode HTML`, which keeps the line breaks — "
      "never embed it in a rich message.",
@@ -2042,13 +2042,13 @@ MUTATIONS = [
     # own call sites; dropping either same-wake exception
     # must turn its B2 test red.
     ("R15-B2: the Forwarding paragraph's same-wake exception",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/chat-access.md",
      "settle whether a route is active — the payload's "
      "`route_active` flag when present, otherwise "
      "`chat_route_get`, unless the same-wake exception in "
-     "the State flags paragraph applies, in which case run "
-     "`chat_route_get` — and when a route is active run "
-     "`chat_route_get` for its target.",
+     "the State flags paragraph in the core applies, in "
+     "which case run `chat_route_get` — and when a route "
+     "is active run `chat_route_get` for its target.",
      "settle whether a route is active — the payload's "
      "`route_active` flag when present, otherwise "
      "`chat_route_get` — and when a route is active run "
@@ -2056,14 +2056,14 @@ MUTATIONS = [
      "test_prompt_anchors.TestForwardingFlagException."
      "test_forwarding_carries_same_wake_exception"),
     ("R15-B2: the Rename paragraph's same-wake exception",
-     "docs/worker-prompt.md",
+     "docs/worker-sections/chat-access.md",
      "settle whether a rename is pending — the payload's "
      "`rename_pending` flag when present, otherwise "
      "`chat_rename_pending_get`, unless the same-wake "
-     "exception in the State flags paragraph applies, in "
-     "which case run `chat_rename_pending_get` — and when "
-     "one is pending run `chat_rename_pending_get` for its "
-     "details",
+     "exception in the State flags paragraph in the core "
+     "applies, in which case run `chat_rename_pending_get` "
+     "— and when one is pending run "
+     "`chat_rename_pending_get` for its details",
      "settle whether a rename is pending — the payload's "
      "`rename_pending` flag when present, otherwise "
      "`chat_rename_pending_get` — and when one is pending "
@@ -2095,6 +2095,133 @@ MUTATIONS = [
      "",
      "test_slim_prompt.TestSlimPrompt."
      "test_slim_flags_staleness_note"),
+    # Round 17: the split prompt. Weakening an index
+    # entry's trigger wording, or dropping a section's
+    # pointer back at the core, must turn the split tests
+    # red — an index a literal reader cannot act on is how
+    # a needed section silently stops being read.
+    ("R17: the media index entry carries its trigger",
+     "docs/worker-prompt.md",
+     "- `docs/worker-sections/media.md` — read it when any "
+     "entry has kind",
+     "- `docs/worker-sections/media.md` — background "
+     "reference for any entry kind",
+     "test_prompt_split.TestSectionIndex."
+     "test_every_index_entry_carries_a_trigger"),
+    ("R17: a section points back at the core",
+     "docs/worker-sections/media.md",
+     "the core\nis `docs/worker-prompt.md`.",
+     "the core\nis the core prompt file.",
+     "test_prompt_split.TestSectionFiles."
+     "test_every_section_points_back_at_the_core"),
+    # Round 18: the split's reachability gaps. Dropping
+    # any of the new trigger clauses, pointers or flags
+    # must turn its split test red — a section no trigger
+    # can reach is a rule the worker never reads.
+    ("R18-B1: the chat-access trigger covers rename_pending",
+     "docs/worker-prompt.md",
+     "when the payload's `rename_pending` flag is true or "
+     "absent, ",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_chat_access_trigger_covers_rename_pending"),
+    ("R18-B1: a true flag means read the chat-access section",
+     "docs/worker-prompt.md",
+     "a `true` flag means read the chat-access section "
+     "file and run the matching helper",
+     "a `true` flag means run the matching helper",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_state_flags_paragraph_points_true_flag_at_"
+     "chat_access"),
+    ("R18-B3: the chat-access trigger covers returned handoffs",
+     "docs/worker-prompt.md",
+     ", when this wake is a returned handoff from a "
+     "routed chat",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_chat_access_trigger_covers_returned_handoff"),
+    ("R18-B3: the chat-access trigger covers the watcher cycle",
+     "docs/worker-prompt.md",
+     ", or when this wake is a forwards-watcher cycle "
+     "(you are about to run `chat_forward_expire` or "
+     "`chat_forward_list`)",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_chat_access_trigger_covers_forwards_watcher"),
+    ("R18-B2: the confirmations trigger covers follow-on reads",
+     "docs/worker-prompt.md",
+     " After `confirm_begin` returns a payload, also read "
+     "the section that owns its action before executing "
+     "it — `docs/worker-sections/commands.md` for `note`, "
+     "`progress`, `done`, `cancelreminder` and `remind`; "
+     "`docs/worker-sections/chat-access.md` for "
+     "`chat_rename`.",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_confirmations_trigger_covers_follow_on_reads"),
+    ("R18: the formatting trigger covers /chat, /search, /chats",
+     "docs/worker-prompt.md",
+     "read it when any entry is a `/chat`, `/search` or "
+     "`/chats` entry, ",
+     "read it ",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_formatting_trigger_covers_chat_search_chats"),
+    ("R18: the commands trigger covers pagination and reveal",
+     "docs/worker-prompt.md",
+     ", or when a callback is a pagination tap "
+     "(`ui:<id>:next`) or a quiz-reveal tap "
+     "(`ui:<id>:reveal`)",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_commands_trigger_covers_pagination_and_reveal"),
+    ("R18-B4: the escape rule lives in the core",
+     "docs/worker-prompt.md",
+     "**Escape before you embed.** Rich HTML is not "
+     "sanitized by the helper, so escape owner/file text "
+     "before embedding it and never embed raw document "
+     "text as HTML. This applies to every send, on every "
+     "wake, whether or not the formatting section file is "
+     "read for that wake.\n\n",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_escape_rule_lives_in_the_core"),
+    ("R18-B4: media replies carry --strip-urls",
+     "docs/worker-sections/media.md",
+     "send photo, document and transcript replies with "
+     "`--strip-urls`, so the helper strips any bare URL "
+     "in code — ",
+     "",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_media_replies_carry_strip_urls"),
+    ("R18: the /chats bullet carries --strip-urls",
+     "docs/worker-sections/commands.md",
+     "file says, and send it with `--strip-urls`.",
+     "file says.",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_chats_bullet_carries_strip_urls"),
+    ("R18: the confirm set list includes remind",
+     "docs/worker-sections/confirmations.md",
+     "confirm set (note, progress, done, cancelreminder, "
+     "remind)",
+     "confirm set (note, progress, done, cancelreminder)",
+     "test_prompt_split.TestRound18TriggerReachability."
+     "test_confirm_set_list_includes_remind"),
+    ("R18: Forwarding names the flags paragraph in the core",
+     "docs/worker-sections/chat-access.md",
+     "the State flags paragraph in the core applies, in "
+     "which case run `chat_route_get`",
+     "the State flags paragraph applies, in which case "
+     "run `chat_route_get`",
+     "test_prompt_anchors.TestForwardingFlagException."
+     "test_forwarding_carries_same_wake_exception"),
+    ("R18: Rename names the flags paragraph in the core",
+     "docs/worker-sections/chat-access.md",
+     "the State flags paragraph in the core applies, in "
+     "which case run `chat_rename_pending_get`",
+     "the State flags paragraph applies, in which case "
+     "run `chat_rename_pending_get`",
+     "test_prompt_anchors.TestRenameFlagException."
+     "test_rename_carries_same_wake_exception"),
 ]
 
 
